@@ -1,0 +1,321 @@
+#!/usr/bin/env node
+'use strict';
+
+// cowork-purge — clean up archived cowork sessions.
+//
+// SAFETY:
+//   - Default mode is --dry-run: nothing is deleted, just listed.
+//   - Real deletion requires --apply (explicit opt-in).
+//   - Only sessions with metadata.isArchived === true are considered.
+//   - Each candidate's metadata path AND its companion storage dir are
+//     validated to live under DIRS.claudeLocalAgentRoot before unlink —
+//     we never touch anything outside that tree.
+//   - Every (planned or actual) deletion is appended to a JSONL log at
+//     ~/.local/state/claude-cowork/logs/purge.log so you can audit later.
+//
+// USAGE:
+//   cowork-purge                          # dry-run, last-activity > 30d
+//   cowork-purge --older-than=14d         # custom age threshold
+//   cowork-purge --all-archived           # any archived session, any age
+//   cowork-purge --apply                  # actually delete (still archived only)
+//   cowork-purge --json                   # machine-readable plan/result
+//
+// EXIT:
+//   0 — clean exit (no candidates / dry-run completed / apply succeeded)
+//   1 — argument error or any deletion failed (see purge.log)
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const { createDirs } = require('./stubs/cowork/dirs.js');
+const stats = require('./cowork-stats');
+
+const DIRS = createDirs();
+
+// ---------------------------------------------------------------------------
+// argv
+// ---------------------------------------------------------------------------
+
+function parseDuration(spec) {
+  // Accepts "30d", "12h", "1w". Returns milliseconds. null on parse failure.
+  if (typeof spec !== 'string' || !spec) return null;
+  const m = /^(\d+)([dhwm])$/.exec(spec.trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 10);
+  const unit = m[2];
+  const factor = { h: 3600e3, d: 86400e3, w: 7 * 86400e3, m: 30 * 86400e3 }[unit];
+  return n * factor;
+}
+
+function parseArgs(argv) {
+  const out = {
+    apply: false,
+    olderThanMs: 30 * 86400e3,
+    allArchived: false,
+    json: false,
+    help: false,
+    error: null,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') out.help = true;
+    else if (a === '--apply') out.apply = true;
+    else if (a === '--all-archived') out.allArchived = true;
+    else if (a === '--json') out.json = true;
+    else if (a === '--older-than') {
+      const d = parseDuration(argv[++i]);
+      if (d == null) { out.error = 'invalid --older-than'; break; }
+      out.olderThanMs = d;
+    } else if (a.startsWith('--older-than=')) {
+      const d = parseDuration(a.slice('--older-than='.length));
+      if (d == null) { out.error = 'invalid --older-than'; break; }
+      out.olderThanMs = d;
+    } else {
+      out.error = `unknown arg: ${a}`;
+      break;
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (exported)
+// ---------------------------------------------------------------------------
+
+// Decide whether a session metadata is a candidate for purging.
+// Returns null if not a candidate, or an object describing why it is.
+function classifyCandidate(metadata, opts, nowMs) {
+  if (!metadata || typeof metadata !== 'object') return null;
+  if (metadata.isArchived !== true) return null;
+  const lastActivityMs = Number(metadata.lastActivityAt) || Number(metadata.createdAt) || 0;
+  if (opts.allArchived) {
+    return { reason: 'all-archived', lastActivityMs };
+  }
+  if (!Number.isFinite(opts.olderThanMs)) return null;
+  if (lastActivityMs <= 0) return null;
+  if (nowMs - lastActivityMs < opts.olderThanMs) return null;
+  return { reason: 'old-archived', lastActivityMs };
+}
+
+// Validates that a target path is a non-root subpath of root. Used as the
+// last line of defence before any rm — we never want to delete outside the
+// claudeLocalAgentRoot tree, and we never want to delete the root itself.
+function isPathSafelyUnder(root, target) {
+  if (typeof root !== 'string' || typeof target !== 'string') return false;
+  const r = path.resolve(root);
+  const t = path.resolve(target);
+  if (t === r) return false; // never delete the root itself
+  const rWithSep = r.endsWith(path.sep) ? r : r + path.sep;
+  return t.startsWith(rWithSep);
+}
+
+function buildPlan(sessionEntries, opts, nowMs, root) {
+  const plan = [];
+  let skippedUnsafe = 0;
+  for (const { metadata, metadataPath } of sessionEntries) {
+    const verdict = classifyCandidate(metadata, opts, nowMs);
+    if (!verdict) continue;
+    const sessionDir = stats.sessionDirFromMetadataPath(metadataPath);
+    if (!isPathSafelyUnder(root, metadataPath) ||
+        !isPathSafelyUnder(root, sessionDir)) {
+      skippedUnsafe += 1;
+      continue;
+    }
+    plan.push({
+      processName: metadata.processName || '(unnamed)',
+      sessionId: metadata.sessionId || null,
+      title: metadata.title || '',
+      lastActivityMs: verdict.lastActivityMs,
+      reason: verdict.reason,
+      metadataPath,
+      sessionDir,
+    });
+  }
+  plan.sort((a, b) => a.lastActivityMs - b.lastActivityMs);
+  return { plan, skippedUnsafe };
+}
+
+// ---------------------------------------------------------------------------
+// Output / FS
+// ---------------------------------------------------------------------------
+
+const COLOR = process.stdout.isTTY && !process.env.NO_COLOR;
+const c = {
+  reset: COLOR ? '\x1b[0m' : '',
+  bold:  COLOR ? '\x1b[1m' : '',
+  dim:   COLOR ? '\x1b[2m' : '',
+  red:   COLOR ? '\x1b[31m' : '',
+  green: COLOR ? '\x1b[32m' : '',
+  yel:   COLOR ? '\x1b[33m' : '',
+  cyan:  COLOR ? '\x1b[36m' : '',
+};
+
+function fmtAge(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '—';
+  const sec = Math.floor((Date.now() - ms) / 1000);
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`;
+  if (sec < 86400 * 30) return `${Math.floor(sec / 86400)}d ago`;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function appendPurgeLog(entry) {
+  const logPath = path.join(DIRS.coworkLogsDir, 'purge.log');
+  try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(logPath, JSON.stringify(entry) + '\n', { mode: 0o600 });
+  } catch (_) { /* don't crash on log failure */ }
+}
+
+function rmrf(targetPath) {
+  // Bounded by isPathSafelyUnder check upstream. Use Node's recursive rm
+  // (Node ≥14.14.0) with force so we don't error on missing files.
+  fs.rmSync(targetPath, { recursive: true, force: true });
+}
+
+function deleteEntry(entry) {
+  // Order: storage dir first, metadata file second. If we crash mid-way we'd
+  // rather have an orphaned metadata file (visible to the next run) than a
+  // dangling metadata file pointing to deleted data.
+  rmrf(entry.sessionDir);
+  rmrf(entry.metadataPath);
+}
+
+function bytesForEntry(entry) {
+  return stats.diskUsageBytes(entry.sessionDir);
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+function printHelp() {
+  console.log(`cowork-purge — clean up archived cowork sessions
+
+Usage: cowork-purge [options]
+
+Options:
+  --apply              actually delete (default is dry-run)
+  --older-than <spec>  age threshold for last activity (default: 30d)
+                       spec format: 12h, 14d, 2w, 1m
+  --all-archived       any archived session, regardless of age
+  --json               machine-readable plan/result
+  -h, --help           show this help
+
+Targets only sessions where metadata.isArchived === true.
+Audit trail: ~/.local/state/claude-cowork/logs/purge.log`);
+}
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) { printHelp(); process.exit(0); }
+  if (opts.error) {
+    console.error(`cowork-purge: ${opts.error}`);
+    printHelp();
+    process.exit(1);
+  }
+
+  const root = DIRS.claudeLocalAgentRoot;
+  const metadataFiles = stats.findSessionMetadataFiles(root);
+  const sessionEntries = metadataFiles
+    .map(p => ({ metadata: stats.readSessionMetadata(p), metadataPath: p }))
+    .filter(e => e.metadata);
+
+  const { plan, skippedUnsafe } = buildPlan(sessionEntries, opts, Date.now(), root);
+
+  if (opts.json) {
+    const planWithSizes = plan.map(p => ({ ...p, bytes: bytesForEntry(p) }));
+    let result = null;
+    if (opts.apply && plan.length) {
+      const errors = [];
+      for (const entry of planWithSizes) {
+        try {
+          deleteEntry(entry);
+          appendPurgeLog({ ts: new Date().toISOString(), action: 'deleted', ...entry });
+        } catch (e) {
+          errors.push({ entry, error: e.message });
+          appendPurgeLog({ ts: new Date().toISOString(), action: 'delete_failed',
+                           error: e.message, ...entry });
+        }
+      }
+      result = { applied: plan.length - errors.length, errors };
+    }
+    console.log(JSON.stringify({
+      mode: opts.apply ? 'apply' : 'dry-run',
+      olderThanMs: opts.allArchived ? null : opts.olderThanMs,
+      allArchived: opts.allArchived,
+      skippedUnsafe,
+      planCount: plan.length,
+      plan: planWithSizes,
+      result,
+    }, null, 2));
+    process.exit(result && result.errors.length ? 1 : 0);
+  }
+
+  const mode = opts.apply ? `${c.red}APPLY${c.reset}` : `${c.green}dry-run${c.reset}`;
+  const ageDesc = opts.allArchived ? 'all archived' : `archived + last activity > ${opts.olderThanMs / 86400e3}d`;
+  console.log(`${c.bold}cowork-purge${c.reset} — mode=${mode}  filter=${ageDesc}`);
+
+  if (skippedUnsafe > 0) {
+    console.log(`  ${c.yel}skipped ${skippedUnsafe} candidates whose paths fell outside the local-agent-mode-sessions root${c.reset}`);
+  }
+
+  if (!plan.length) {
+    console.log(`\n${c.green}nothing to purge${c.reset} ${c.dim}— filter matched 0 sessions${c.reset}`);
+    process.exit(0);
+  }
+
+  let totalBytes = 0;
+  console.log(`\n${c.bold}plan${c.reset} (${plan.length} session${plan.length === 1 ? '' : 's'}):`);
+  for (const e of plan) {
+    const b = bytesForEntry(e);
+    if (Number.isFinite(b)) totalBytes += b;
+    const sizeCol = stats.fmtBytes(b);
+    const title = e.title ? e.title.slice(0, 50) : '(no title)';
+    console.log(`  ${c.dim}${fmtAge(e.lastActivityMs).padEnd(10)}${c.reset} ${e.processName.padEnd(28)} ${sizeCol.padStart(7)}  ${c.dim}${title}${c.reset}`);
+  }
+  console.log(`\n  ${c.bold}total: ${stats.fmtBytes(totalBytes)} across ${plan.length} session${plan.length === 1 ? '' : 's'}${c.reset}`);
+
+  if (!opts.apply) {
+    console.log(`\n${c.dim}re-run with --apply to actually delete${c.reset}`);
+    // Still log the dry-run for audit
+    for (const entry of plan) {
+      appendPurgeLog({ ts: new Date().toISOString(), action: 'dry_run', ...entry });
+    }
+    process.exit(0);
+  }
+
+  // --apply: delete
+  console.log(`\n${c.bold}deleting...${c.reset}`);
+  let okCount = 0;
+  let errCount = 0;
+  for (const entry of plan) {
+    try {
+      deleteEntry(entry);
+      appendPurgeLog({ ts: new Date().toISOString(), action: 'deleted', ...entry });
+      okCount += 1;
+      console.log(`  ${c.green}deleted${c.reset} ${entry.processName}`);
+    } catch (e) {
+      appendPurgeLog({ ts: new Date().toISOString(), action: 'delete_failed',
+                       error: e.message, ...entry });
+      errCount += 1;
+      console.log(`  ${c.red}failed${c.reset}  ${entry.processName} — ${e.message}`);
+    }
+  }
+  console.log(`\n${c.bold}result:${c.reset} ${c.green}${okCount} deleted${c.reset}` +
+              (errCount > 0 ? `, ${c.red}${errCount} failed${c.reset}` : '') +
+              `  ${c.dim}— audit: ~/.local/state/claude-cowork/logs/purge.log${c.reset}`);
+  process.exit(errCount > 0 ? 1 : 0);
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  parseArgs,
+  parseDuration,
+  classifyCandidate,
+  isPathSafelyUnder,
+  buildPlan,
+};
