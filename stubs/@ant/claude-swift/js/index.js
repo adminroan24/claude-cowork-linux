@@ -1813,6 +1813,7 @@ class SwiftAddonStub extends EventEmitter {
     if (authReject) {
       SPAWN_DIAG.record(SPAWN_DIAG.KIND.AUTH_REJECTED, {
         processId: processState.id,
+        processName: processState.processName,
         snippet: authReject.snippet,
       });
     }

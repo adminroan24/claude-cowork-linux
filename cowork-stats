@@ -18,6 +18,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { spawnSync } = require('child_process');
 
 const { createDirs } = require('./stubs/cowork/dirs.js');
 
@@ -99,7 +100,14 @@ function readDiagnosticsEvents(logPath, sinceMs, fsImpl = fs) {
   return events;
 }
 
-function summarizeSessions(metadatas, sinceMs) {
+// Accepts an array of { metadata, metadataPath } objects so the per-session
+// row can later show disk usage and resolve transcripts. metadataPath is
+// optional — pass plain metadatas in tests or when path is irrelevant.
+function summarizeSessions(metadatasOrEntries, sinceMs) {
+  const entries = (metadatasOrEntries || []).map(item => {
+    if (item && typeof item === 'object' && 'metadata' in item) return item;
+    return { metadata: item, metadataPath: null };
+  });
   const summary = {
     total: 0,
     active: 0,
@@ -109,7 +117,7 @@ function summarizeSessions(metadatas, sinceMs) {
     createdInWindow: 0,
     lastActivityAt: null,
   };
-  for (const m of metadatas) {
+  for (const { metadata: m, metadataPath } of entries) {
     if (!m || typeof m !== 'object') continue;
     summary.total += 1;
     if (m.isArchived) summary.archived += 1; else summary.active += 1;
@@ -128,12 +136,77 @@ function summarizeSessions(metadatas, sinceMs) {
           model: m.model || '',
           lastActivityAt: m.lastActivityAt,
           isArchived: !!m.isArchived,
+          metadataPath,
         });
       }
     }
   }
   summary.recentlyActive.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
   return summary;
+}
+
+// Counts diagnostic events per processName, partitioned into "errors"
+// (anything except plain successful exits) so the per-session row can show
+// "you had N errors in the last window for this session."
+//
+// Pure: takes events and an optional set of names to keep. Returns a map
+// keyed by processName.
+const ERROR_KINDS = new Set([
+  'auth_rejected',
+  'spawn_throw',
+  'spawn_proc_error',
+  'exit_nonzero',
+  'exit_signaled',
+]);
+
+function correlateDiagnosticsBySession(events, sinceMs) {
+  const byName = new Map();
+  for (const e of events) {
+    if (!e || typeof e !== 'object') continue;
+    if (typeof e.processName !== 'string' || !e.processName) continue;
+    const ts = Date.parse(e.ts);
+    if (Number.isFinite(ts) && ts < sinceMs) continue;
+    if (!ERROR_KINDS.has(e.kind)) continue;
+    let entry = byName.get(e.processName);
+    if (!entry) {
+      entry = { errors: 0, byKind: {}, lastTs: null };
+      byName.set(e.processName, entry);
+    }
+    entry.errors += 1;
+    entry.byKind[e.kind] = (entry.byKind[e.kind] || 0) + 1;
+    if (!entry.lastTs || (e.ts || '') > entry.lastTs) entry.lastTs = e.ts;
+  }
+  return byName;
+}
+
+// Resolve session storage dir from a metadata file path. Sessions are stored
+// at <orgDir>/local_<uuid>/ alongside the metadata file <orgDir>/local_<uuid>.json.
+function sessionDirFromMetadataPath(metadataPath) {
+  return metadataPath.replace(/\.json$/i, '');
+}
+
+// Run `du -sb <path>` to get apparent size in bytes. Falls back to null on
+// error (du missing, permission denied, etc.). Bounded with a 5s timeout
+// to avoid hanging on huge trees / NFS issues.
+function diskUsageBytes(targetPath, runner = spawnSync) {
+  if (!targetPath) return null;
+  const r = runner('du', ['-sb', targetPath], {
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (!r || r.status !== 0 || !r.stdout) return null;
+  const m = /^(\d+)\s/.exec(r.stdout);
+  return m ? parseInt(m[1], 10) : null;
+}
+
+function fmtBytes(n) {
+  if (!Number.isFinite(n)) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+  return v >= 100 || i === 0 ? `${Math.round(v)}${units[i]}` : `${v.toFixed(1)}${units[i]}`;
 }
 
 function summarizeDiagnostics(events, sinceMs) {
@@ -188,7 +261,7 @@ function pad(s, n) {
   return s.length >= n ? s : s + ' '.repeat(n - s.length);
 }
 
-function printText(opts, sessions, diag) {
+function printText(opts, sessions, diag, perSessionErrors, totalDiskBytes) {
   console.log(`${c.bold}cowork-stats${c.reset} — last ${opts.days}d window` +
               ` ${c.dim}(${new Date(Date.now() - opts.days * 86400000).toISOString().slice(0, 10)} → today)${c.reset}\n`);
 
@@ -214,11 +287,23 @@ function printText(opts, sessions, diag) {
     for (const s of top) {
       const tag = s.isArchived ? `${c.dim}[archived]${c.reset}` : `${c.green}[active]${c.reset}  `;
       const title = s.title ? `${s.title.slice(0, 60)}` : '(no title)';
-      console.log(`  ${tag} ${pad(s.processName, 28)} ${pad(fmtAge(s.lastActivityAt), 10)} ${c.dim}${title}${c.reset}`);
+      const errEntry = perSessionErrors.get(s.processName);
+      const errCol = errEntry
+        ? `${c.red}err:${errEntry.errors}${c.reset}`
+        : `${c.dim}err:0${c.reset}`;
+      const sizeCol = s.metadataPath
+        ? `${c.dim}${pad(fmtBytes(diskUsageBytes(sessionDirFromMetadataPath(s.metadataPath))), 7)}${c.reset}`
+        : `${c.dim}${pad('—', 7)}${c.reset}`;
+      console.log(`  ${tag} ${pad(s.processName, 28)} ${pad(fmtAge(s.lastActivityAt), 10)} ${sizeCol} ${pad(errCol, 18)} ${c.dim}${title}${c.reset}`);
     }
     if (sessions.recentlyActive.length > top.length) {
       console.log(`  ${c.dim}… ${sessions.recentlyActive.length - top.length} more${c.reset}`);
     }
+  }
+
+  if (totalDiskBytes !== null) {
+    console.log(`\n${c.bold}${c.cyan}disk usage${c.reset}`);
+    console.log(`  local-agent-mode-sessions tree: ${fmtBytes(totalDiskBytes)}`);
   }
 
   console.log(`\n${c.bold}${c.cyan}spawn diagnostics${c.reset}`);
@@ -275,23 +360,31 @@ Options:
   const sinceMs = Date.now() - opts.days * 86400 * 1000;
   const root = DIRS.claudeLocalAgentRoot;
   const metadataFiles = findSessionMetadataFiles(root);
-  const metadatas = metadataFiles.map(p => readSessionMetadata(p)).filter(Boolean);
-  const sessionSummary = summarizeSessions(metadatas, sinceMs);
+  const sessionEntries = metadataFiles
+    .map(p => ({ metadata: readSessionMetadata(p), metadataPath: p }))
+    .filter(e => e.metadata);
+  const sessionSummary = summarizeSessions(sessionEntries, sinceMs);
 
   const diagPath = path.join(DIRS.coworkLogsDir, 'spawn-diagnostics.jsonl');
   const events = readDiagnosticsEvents(diagPath, sinceMs);
   const diagSummary = summarizeDiagnostics(events, sinceMs);
+  const perSessionErrors = correlateDiagnosticsBySession(events, sinceMs);
+  const totalDiskBytes = fs.existsSync(root) ? diskUsageBytes(root) : null;
 
   if (opts.json) {
+    const perSessionObj = {};
+    for (const [name, entry] of perSessionErrors) perSessionObj[name] = entry;
     console.log(JSON.stringify({
       windowDays: opts.days,
       sessions: sessionSummary,
       diagnostics: diagSummary,
+      perSessionErrors: perSessionObj,
+      totalDiskBytes,
     }, null, 2));
     return;
   }
 
-  printText(opts, sessionSummary, diagSummary);
+  printText(opts, sessionSummary, diagSummary, perSessionErrors, totalDiskBytes);
 }
 
 if (require.main === module) {
@@ -302,6 +395,11 @@ module.exports = {
   parseArgs,
   isSessionMetadataName,
   findSessionMetadataFiles,
+  correlateDiagnosticsBySession,
+  sessionDirFromMetadataPath,
+  diskUsageBytes,
+  fmtBytes,
+  ERROR_KINDS,
   readSessionMetadata,
   readDiagnosticsEvents,
   summarizeSessions,
