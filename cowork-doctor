@@ -1,0 +1,340 @@
+#!/usr/bin/env node
+'use strict';
+
+// cowork-doctor — preflight + post-mortem health check for claude-cowork-linux.
+//
+// Read-only by design: never mutates anything, never touches credentials.
+// Run when "it just stopped working" to get a structured rundown of what
+// the runtime expects and what it actually finds.
+//
+// Exit code: 0 if all checks pass / warn, 1 if any check FAILs.
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync, spawnSync } = require('child_process');
+
+const { createDirs } = require('./stubs/cowork/dirs.js');
+
+const DIRS = createDirs();
+const HOME = os.homedir();
+
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+
+const COLOR = process.stdout.isTTY && !process.env.NO_COLOR;
+const c = {
+  reset: COLOR ? '\x1b[0m' : '',
+  bold:  COLOR ? '\x1b[1m' : '',
+  dim:   COLOR ? '\x1b[2m' : '',
+  red:   COLOR ? '\x1b[31m' : '',
+  green: COLOR ? '\x1b[32m' : '',
+  yel:   COLOR ? '\x1b[33m' : '',
+  cyan:  COLOR ? '\x1b[36m' : '',
+};
+
+const TAGS = {
+  ok:   `${c.green}[ok]${c.reset}  `,
+  warn: `${c.yel}[warn]${c.reset}`,
+  fail: `${c.red}[fail]${c.reset}`,
+  info: `${c.cyan}[..]${c.reset}  `,
+};
+
+const summary = { ok: 0, warn: 0, fail: 0 };
+
+function emit(level, label, detail) {
+  summary[level] += 1;
+  const line = `${TAGS[level]} ${c.bold}${label}${c.reset}` + (detail ? ` — ${detail}` : '');
+  console.log(line);
+}
+function ok(label, detail)   { emit('ok', label, detail); }
+function warn(label, detail) { emit('warn', label, detail); }
+function fail(label, detail) { emit('fail', label, detail); }
+
+function section(name) {
+  console.log(`\n${c.bold}${c.cyan}== ${name} ==${c.reset}`);
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function tryStat(p) {
+  try { return fs.lstatSync(p); } catch (_) { return null; }
+}
+
+function tryReadlink(p) {
+  try { return fs.readlinkSync(p); } catch (_) { return null; }
+}
+
+function isWritableDir(p) {
+  try {
+    fs.accessSync(p, fs.constants.W_OK | fs.constants.X_OK);
+    return true;
+  } catch (_) { return false; }
+}
+
+// Locate the claude binary using the same priority as the stub
+// (CLAUDE_CODE_PATH > ~/.local/bin > npm-global > nvm). Stays in sync with
+// stubs/@ant/claude-swift/js/index.js#resolveClaudeBinaryPath.
+function findClaudeBinary() {
+  if (process.env.CLAUDE_CODE_PATH && fs.existsSync(process.env.CLAUDE_CODE_PATH)) {
+    return { path: process.env.CLAUDE_CODE_PATH, source: 'CLAUDE_CODE_PATH' };
+  }
+  const candidates = [
+    [path.join(HOME, '.local/bin/claude'),       '~/.local/bin'],
+    [path.join(HOME, '.npm-global/bin/claude'),  '~/.npm-global/bin'],
+    ['/usr/local/bin/claude',                    '/usr/local/bin'],
+    ['/usr/bin/claude',                          '/usr/bin'],
+  ];
+  for (const [p, source] of candidates) {
+    if (fs.existsSync(p)) return { path: p, source };
+  }
+  return null;
+}
+
+function readClaudeVersion(binPath) {
+  try {
+    const out = execFileSync(binPath, ['--version'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return out.trim();
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+function whichBin(name) {
+  const r = spawnSync('which', [name], { encoding: 'utf8' });
+  return r.status === 0 ? r.stdout.trim() : null;
+}
+
+function readDiagnostics(logPath, withinMs) {
+  if (!fs.existsSync(logPath)) return null;
+  const cutoff = Date.now() - withinMs;
+  let text;
+  try {
+    text = fs.readFileSync(logPath, 'utf8');
+  } catch (e) {
+    return { error: e.message };
+  }
+  const events = [];
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    let entry;
+    try { entry = JSON.parse(line); } catch (_) { continue; }
+    const ts = Date.parse(entry.ts);
+    if (Number.isFinite(ts) && ts < cutoff) continue;
+    events.push(entry);
+  }
+  return events;
+}
+
+// Exposed for unit tests — pure, no FS access.
+function summarizeDiagnostics(events) {
+  const counts = {};
+  let mostRecentAuthRejected = null;
+  for (const e of events) {
+    counts[e.kind] = (counts[e.kind] || 0) + 1;
+    if (e.kind === 'auth_rejected' &&
+        (!mostRecentAuthRejected || (e.ts || '') > (mostRecentAuthRejected.ts || ''))) {
+      mostRecentAuthRejected = e;
+    }
+  }
+  return { counts, mostRecentAuthRejected, total: events.length };
+}
+
+// ---------------------------------------------------------------------------
+// Checks
+// ---------------------------------------------------------------------------
+
+function checkClaudeBinary() {
+  section('Claude Code CLI binary');
+  const found = findClaudeBinary();
+  if (!found) {
+    fail('claude binary not found',
+         'looked in $CLAUDE_CODE_PATH, ~/.local/bin, ~/.npm-global/bin, /usr/local/bin, /usr/bin');
+    console.log(`     ${c.dim}install with: npm install -g @anthropic-ai/claude-code${c.reset}`);
+    return;
+  }
+  ok('claude binary found', `${found.path} (via ${found.source})`);
+
+  const version = readClaudeVersion(found.path);
+  if (typeof version === 'string') {
+    ok('claude --version works', version);
+  } else {
+    warn('claude --version failed', version.error);
+  }
+}
+
+function checkSecretService() {
+  section('Secret service (auth token storage)');
+  const tools = ['secret-tool', 'gnome-keyring-daemon', 'kwalletd5', 'kwalletd6'];
+  const present = tools.filter(t => whichBin(t));
+  if (present.length === 0) {
+    warn('no secret-service tooling found',
+         'Electron safeStorage will fall back to plain-text on disk; ' +
+         'install one of: ' + tools.join(', '));
+    return;
+  }
+  ok('secret-service tooling present', present.join(', '));
+
+  // Quick liveness probe — if secret-tool is here, see if any backend responds.
+  if (whichBin('secret-tool')) {
+    const r = spawnSync('secret-tool', ['search', '--all', 'service', '__cowork-doctor-probe__'],
+                       { encoding: 'utf8', timeout: 3000 });
+    // status 1 with no stderr = empty result, fine. status != 0/1 with a
+    // "Cannot autolaunch" / "no provider" message = backend not running.
+    const stderr = (r.stderr || '').trim();
+    if (stderr && /no provider|cannot autolaunch|unable to|not running/i.test(stderr)) {
+      warn('secret-service backend not responding', stderr.split('\n')[0]);
+    } else {
+      ok('secret-service backend responds');
+    }
+  }
+}
+
+function checkStateDirs() {
+  section('State directories');
+
+  const required = [
+    ['cowork state root', DIRS.coworkStateRoot],
+    ['cowork logs dir', DIRS.coworkLogsDir],
+    ['claude config root', DIRS.claudeConfigRoot],
+    ['local-agent root', DIRS.claudeLocalAgentRoot],
+    ['sessions base', DIRS.claudeSessionsBase],
+  ];
+
+  for (const [label, p] of required) {
+    const stat = tryStat(p);
+    if (!stat) {
+      // Some of these are created on first launch — that's not an error,
+      // it's a "you haven't run cowork yet" signal.
+      warn(label, `does not exist yet: ${p}`);
+      continue;
+    }
+    if (!stat.isDirectory() && !stat.isSymbolicLink()) {
+      fail(label, `not a directory: ${p}`);
+      continue;
+    }
+    if (!isWritableDir(p)) {
+      fail(label, `not writable: ${p}`);
+      continue;
+    }
+    ok(label, p);
+  }
+}
+
+function checkSessionsSymlink() {
+  section('/sessions/ root symlink');
+  const stat = tryStat('/sessions');
+  if (!stat) {
+    // Optional — only created if cowork has run at least once. Don't fail.
+    warn('/sessions does not exist',
+         'created on first cowork launch; this is fine if you have not run it yet');
+    return;
+  }
+  if (!stat.isSymbolicLink()) {
+    fail('/sessions is not a symlink', 'must be a symlink to claudeSessionsBase');
+    return;
+  }
+  const target = tryReadlink('/sessions');
+  const expected = DIRS.claudeSessionsBase;
+  if (target !== expected) {
+    fail('/sessions points to wrong target', `is "${target}", expected "${expected}"`);
+    return;
+  }
+  if (!fs.existsSync('/sessions')) {
+    fail('/sessions symlink dangling', `target ${expected} does not exist`);
+    return;
+  }
+  ok('/sessions symlink', `→ ${target}`);
+}
+
+function checkRecentDiagnostics() {
+  section('Recent spawn diagnostics (last 24h)');
+  const logPath = path.join(DIRS.coworkLogsDir, 'spawn-diagnostics.jsonl');
+  if (!fs.existsSync(logPath)) {
+    ok('no diagnostics log', 'nothing recorded yet — clean state');
+    return;
+  }
+
+  const events = readDiagnostics(logPath, 24 * 60 * 60 * 1000);
+  if (!events) {
+    warn('diagnostics log unreadable', logPath);
+    return;
+  }
+  if (events.error) {
+    warn('diagnostics log read error', events.error);
+    return;
+  }
+
+  const { counts, mostRecentAuthRejected, total } = summarizeDiagnostics(events);
+  if (total === 0) {
+    ok('no spawn issues in last 24h');
+    return;
+  }
+
+  const summaryParts = Object.entries(counts).map(([k, v]) => `${k}=${v}`);
+  if (mostRecentAuthRejected) {
+    fail('auth rejection detected in last 24h',
+         `relogin in the Claude Desktop app may help; snippet: "${mostRecentAuthRejected.snippet || ''}"`);
+    console.log(`     ${c.dim}${summaryParts.join(', ')}${c.reset}`);
+  } else if (counts.exit_nonzero || counts.spawn_proc_error || counts.spawn_throw) {
+    warn('spawn errors recorded in last 24h', summaryParts.join(', '));
+    console.log(`     ${c.dim}log: ${logPath}${c.reset}`);
+  } else {
+    ok('diagnostics log healthy', summaryParts.join(', '));
+  }
+}
+
+function checkLaunchScript() {
+  section('Launch script & paths');
+  const launchSh = path.join(__dirname, 'launch.sh');
+  if (!fs.existsSync(launchSh)) {
+    warn('launch.sh missing', launchSh);
+    return;
+  }
+  try {
+    fs.accessSync(launchSh, fs.constants.X_OK);
+    ok('launch.sh present and executable');
+  } catch (_) {
+    warn('launch.sh not executable', `chmod +x ${launchSh}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+function main() {
+  console.log(`${c.bold}cowork-doctor${c.reset} — read-only health check\n` +
+              `${c.dim}HOME=${HOME}${c.reset}`);
+
+  checkClaudeBinary();
+  checkSecretService();
+  checkStateDirs();
+  checkSessionsSymlink();
+  checkLaunchScript();
+  checkRecentDiagnostics();
+
+  console.log(`\n${c.bold}summary:${c.reset} ` +
+              `${c.green}${summary.ok} ok${c.reset}, ` +
+              `${c.yel}${summary.warn} warn${c.reset}, ` +
+              `${c.red}${summary.fail} fail${c.reset}`);
+
+  process.exit(summary.fail > 0 ? 1 : 0);
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  // Exported for unit testing — pure logic only.
+  summarizeDiagnostics,
+  findClaudeBinary,
+};
