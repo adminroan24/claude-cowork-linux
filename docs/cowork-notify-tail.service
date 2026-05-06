@@ -1,0 +1,33 @@
+# Sample systemd user unit for cowork-notify-tail.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   sed "s|REPO_ROOT|$PWD|" docs/cowork-notify-tail.service \
+#     > ~/.config/systemd/user/cowork-notify-tail.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now cowork-notify-tail.service
+#
+# Logs:
+#   journalctl --user -u cowork-notify-tail -f
+#
+# Uninstall:
+#   systemctl --user disable --now cowork-notify-tail.service
+#   rm ~/.config/systemd/user/cowork-notify-tail.service
+
+[Unit]
+Description=Claude Cowork — desktop notifications for spawn diagnostics
+Documentation=https://github.com/anthropics/claude-cowork-linux
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=REPO_ROOT/cowork-notify-tail --kinds=auth_rejected
+Restart=on-failure
+RestartSec=5s
+# Quietly accept that notify-send may not respond if the desktop bus is
+# torn down during logout — the unit will be restarted on next login.
+SuccessExitStatus=0 1
+
+[Install]
+WantedBy=graphical-session.target

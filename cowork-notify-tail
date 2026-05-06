@@ -1,0 +1,260 @@
+#!/usr/bin/env node
+'use strict';
+
+// cowork-notify-tail — watch the spawn-diagnostics JSONL log and pop a
+// desktop notification when an event of interest appears. Default kinds:
+// auth_rejected (the high-signal "you need to relogin" event).
+//
+// Read-only: this never mutates state, never touches credentials. Designed
+// to run either ad-hoc in a terminal or as a long-lived systemd user unit.
+//
+// Usage:
+//   cowork-notify-tail                       # watch defaults
+//   cowork-notify-tail --kinds=auth_rejected,exit_nonzero
+//   cowork-notify-tail --log /custom/path.jsonl
+//   cowork-notify-tail --no-notify           # log to stdout only
+//   cowork-notify-tail --backfill 10         # also notify for last N matching
+//                                            #   events seen on startup
+//
+// Exit codes:
+//   0 — terminated by SIGINT/SIGTERM after running normally
+//   1 — fatal error (e.g. notify-send missing AND --require-notify set)
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync, spawn } = require('child_process');
+
+const { createDirs } = require('./stubs/cowork/dirs.js');
+const DIRS = createDirs();
+
+const DEFAULT_LOG = path.join(DIRS.coworkLogsDir, 'spawn-diagnostics.jsonl');
+const DEFAULT_KINDS = ['auth_rejected'];
+
+// ---------------------------------------------------------------------------
+// Argv parsing — minimal, no extra deps
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv) {
+  const out = {
+    log: DEFAULT_LOG,
+    kinds: DEFAULT_KINDS.slice(),
+    notify: true,
+    requireNotify: false,
+    backfill: 0,
+    help: false,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') out.help = true;
+    else if (a === '--no-notify') out.notify = false;
+    else if (a === '--require-notify') out.requireNotify = true;
+    else if (a === '--log') out.log = argv[++i];
+    else if (a.startsWith('--log=')) out.log = a.slice('--log='.length);
+    else if (a === '--kinds') out.kinds = argv[++i].split(',').map(s => s.trim()).filter(Boolean);
+    else if (a.startsWith('--kinds=')) out.kinds = a.slice('--kinds='.length).split(',').map(s => s.trim()).filter(Boolean);
+    else if (a === '--backfill') out.backfill = parseInt(argv[++i], 10) || 0;
+    else if (a.startsWith('--backfill=')) out.backfill = parseInt(a.slice('--backfill='.length), 10) || 0;
+    else {
+      console.error(`cowork-notify-tail: unknown arg: ${a}`);
+      out.help = true;
+    }
+  }
+  return out;
+}
+
+function printHelp() {
+  console.log(`cowork-notify-tail — watch claude-cowork spawn diagnostics
+
+Usage: cowork-notify-tail [options]
+
+Options:
+  --log <path>          path to JSONL log (default: ${DEFAULT_LOG})
+  --kinds <a,b,c>       comma-separated event kinds to react to
+                        (default: ${DEFAULT_KINDS.join(',')})
+  --backfill <n>        on startup, also notify for the last N matching events
+                        already in the log (default: 0)
+  --no-notify           don't call notify-send, just print to stdout
+  --require-notify      exit 1 if notify-send is unavailable
+  -h, --help            show this help
+
+Available kinds:
+  auth_rejected      CLI emitted an auth/oauth-shaped error
+  exit_nonzero       CLI exited with non-zero status
+  exit_signaled      CLI killed by signal
+  spawn_proc_error   nodeSpawn error (ENOENT / EACCES)
+  spawn_throw        synchronous throw inside spawn()`);
+}
+
+// ---------------------------------------------------------------------------
+// notify-send
+// ---------------------------------------------------------------------------
+
+function detectNotifySend() {
+  try {
+    execFileSync('which', ['notify-send'], { stdio: 'ignore' });
+    return true;
+  } catch (_) { return false; }
+}
+
+const NOTIFY_TITLES = {
+  auth_rejected:    'Claude Cowork: relogin needed',
+  exit_nonzero:     'Claude Cowork: CLI exited with error',
+  exit_signaled:    'Claude Cowork: CLI killed by signal',
+  spawn_proc_error: 'Claude Cowork: spawn failed',
+  spawn_throw:      'Claude Cowork: spawn threw',
+};
+
+const NOTIFY_URGENCY = {
+  auth_rejected:    'critical',
+  exit_nonzero:     'normal',
+  exit_signaled:    'normal',
+  spawn_proc_error: 'critical',
+  spawn_throw:      'critical',
+};
+
+function buildBody(event) {
+  const parts = [];
+  if (event.processId) parts.push(`process: ${event.processId}`);
+  if (typeof event.code === 'number') parts.push(`code: ${event.code}`);
+  if (event.signal) parts.push(`signal: ${event.signal}`);
+  if (event.message) parts.push(`error: ${event.message}`);
+  if (event.snippet) parts.push(event.snippet);
+  if (event.command) parts.push(`cmd: ${event.command}`);
+  return parts.join('\n') || '(no details)';
+}
+
+function sendNotification(event, opts) {
+  const title = NOTIFY_TITLES[event.kind] || `Claude Cowork: ${event.kind}`;
+  const body = buildBody(event);
+  const urgency = NOTIFY_URGENCY[event.kind] || 'normal';
+  console.log(`[${event.ts || new Date().toISOString()}] ${title} — ${body.replace(/\n/g, ' | ')}`);
+  if (!opts.notify || !opts.notifyAvailable) return;
+  try {
+    execFileSync('notify-send',
+      ['--app-name=cowork', '--icon=dialog-warning', `--urgency=${urgency}`, title, body],
+      { stdio: 'ignore', timeout: 5000 });
+  } catch (e) {
+    console.error(`cowork-notify-tail: notify-send failed: ${e.message}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// JSONL tailing
+// ---------------------------------------------------------------------------
+
+// Pure helper, exposed for tests.
+function parseJsonlChunk(chunk, partial) {
+  const buf = (partial || '') + chunk;
+  const lines = buf.split('\n');
+  const tail = lines.pop(); // last element is the trailing partial line
+  const events = [];
+  for (const line of lines) {
+    if (!line) continue;
+    try { events.push(JSON.parse(line)); } catch (_) { /* skip malformed */ }
+  }
+  return { events, partial: tail };
+}
+
+function readBackfill(logPath, n, kinds) {
+  if (n <= 0 || !fs.existsSync(logPath)) return [];
+  const text = fs.readFileSync(logPath, 'utf8');
+  const matched = [];
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    let e; try { e = JSON.parse(line); } catch (_) { continue; }
+    if (kinds.includes(e.kind)) matched.push(e);
+  }
+  return matched.slice(-n);
+}
+
+function startTail(logPath, onEvent) {
+  // Use `tail -F -n 0` — reliable across rotation, follows reopen on rename.
+  const proc = spawn('tail', ['-F', '-n', '0', logPath], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let partial = '';
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', (chunk) => {
+    const { events, partial: nextPartial } = parseJsonlChunk(chunk, partial);
+    partial = nextPartial;
+    for (const e of events) onEvent(e);
+  });
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (data) => {
+    // tail emits informational messages on rotation — pass through but
+    // don't treat as fatal.
+    const trimmed = data.trim();
+    if (trimmed && !/has been replaced|inaccessible|file truncated/i.test(trimmed)) {
+      console.error(`tail: ${trimmed}`);
+    }
+  });
+  proc.on('exit', (code) => {
+    console.error(`cowork-notify-tail: tail exited (code ${code}); shutting down`);
+    process.exit(code === 0 ? 0 : 1);
+  });
+  return proc;
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) { printHelp(); process.exit(0); }
+
+  const notifyAvailable = detectNotifySend();
+  if (!notifyAvailable && opts.requireNotify) {
+    console.error('cowork-notify-tail: notify-send not found and --require-notify was set');
+    process.exit(1);
+  }
+  if (!notifyAvailable && opts.notify) {
+    console.error('cowork-notify-tail: notify-send not found, falling back to stdout-only');
+  }
+
+  // Make sure the log file path's directory exists (so `tail -F` waits for
+  // the file rather than erroring out).
+  try {
+    fs.mkdirSync(path.dirname(opts.log), { recursive: true, mode: 0o700 });
+  } catch (_) {}
+  if (!fs.existsSync(opts.log)) {
+    try { fs.writeFileSync(opts.log, '', { mode: 0o600 }); } catch (_) {}
+  }
+
+  console.log(`cowork-notify-tail: watching ${opts.log}`);
+  console.log(`cowork-notify-tail: kinds=${opts.kinds.join(',')}` +
+              (opts.backfill > 0 ? ` backfill=${opts.backfill}` : ''));
+
+  const seen = new Set();
+  const tailOpts = { notify: opts.notify, notifyAvailable };
+  const handler = (event) => {
+    if (!event || !opts.kinds.includes(event.kind)) return;
+    const key = `${event.ts || ''}|${event.kind}|${event.processId || ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    sendNotification(event, tailOpts);
+  };
+
+  for (const e of readBackfill(opts.log, opts.backfill, opts.kinds)) handler(e);
+
+  const proc = startTail(opts.log, handler);
+
+  const shutdown = () => {
+    try { proc.kill('SIGTERM'); } catch (_) {}
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  parseArgs,
+  parseJsonlChunk,
+  buildBody,
+  readBackfill,
+};
