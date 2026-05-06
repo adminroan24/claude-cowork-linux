@@ -538,6 +538,7 @@ flag listings.
 | `./cowork-notify-tail` | Tails `spawn-diagnostics.jsonl` and pops `notify-send` for `auth_rejected` (and any other kinds you opt into via `--kinds`) | read-only; falls back to stdout if `notify-send` is missing |
 | `./cowork-archive` | Toggle the `isArchived` flag on sessions by name, or bulk-archive everything idle past a threshold | mutating; bulk-archive is **dry-run by default** |
 | `./cowork-purge` | Cleans up archived sessions older than N days, with size preview before delete | **dry-run by default** — `--apply` is required to actually delete |
+| `./cowork-export` | Bundles a session's metadata + transcripts + diagnostics into a tar.gz suitable for bug reports | read-only; `redactCredentials()` applied by default (review before sharing) |
 
 Diagnostic events live at `~/.local/state/claude-cowork/logs/spawn-diagnostics.jsonl`
 (JSONL, rotates at 10 MB) and the purge audit trail at `purge.log` next to it.
@@ -565,6 +566,10 @@ systemctl --user enable --now cowork-notify-tail.service
 ./cowork-archive idle --older-than=30d --apply
 ./cowork-purge --older-than=60d             # dry-run, lists candidates with sizes
 ./cowork-purge --older-than=60d --apply     # actually delete; audit at purge.log
+
+# Filing a bug report
+./cowork-export <session-name>              # ./cowork-export-<name>-<ts>.tar.gz
+./cowork-export <session-name> --no-redact  # raw transcripts (review carefully)
 ```
 
 ---

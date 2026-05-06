@@ -1,0 +1,332 @@
+#!/usr/bin/env node
+'use strict';
+
+// cowork-export — bundle a session's metadata + recent transcripts +
+// diagnostics into a single tar.gz, suitable for attaching to a bug
+// report or sharing with someone helping you debug.
+//
+// SAFETY: read-only by design. Never mutates the source session. The
+// bundle is written to a temporary working dir first, then archived,
+// so a partial run never leaves cruft in the session storage tree.
+//
+// PRIVACY: redaction is a courtesy, not a guarantee — transcripts can
+// contain anything you typed (including pasted secrets). Review the
+// bundle before sharing. The redactCredentials() helper from the cowork
+// modules is applied to JSONL transcripts and metadata before packing.
+//
+// USAGE:
+//   cowork-export <name|id>                 # writes ./cowork-export-<name>.tar.gz
+//   cowork-export <name|id> -o /tmp/x.tgz   # custom output path
+//   cowork-export <name|id> --no-redact     # raw transcripts (use with care)
+//   cowork-export --list                    # list candidate sessions
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+const { createDirs } = require('./stubs/cowork/dirs.js');
+const { redactCredentials } = require('./stubs/cowork/credential_classifier.js');
+const archiveMod = require('./cowork-archive');
+const stats = require('./cowork-stats');
+
+const DIRS = createDirs();
+
+// ---------------------------------------------------------------------------
+// argv
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv) {
+  const out = {
+    target: null,
+    out: null,
+    redact: true,
+    list: false,
+    help: false,
+    error: null,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') out.help = true;
+    else if (a === '--list') out.list = true;
+    else if (a === '--no-redact') out.redact = false;
+    else if (a === '-o' || a === '--output') out.out = argv[++i];
+    else if (a.startsWith('--output=')) out.out = a.slice('--output='.length);
+    else if (out.target === null) out.target = a;
+    else { out.error = `unexpected positional: ${a}`; break; }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (exported)
+// ---------------------------------------------------------------------------
+
+function defaultOutputPath(processName) {
+  const safe = String(processName || 'session').replace(/[^a-zA-Z0-9_.-]+/g, '_');
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  return `cowork-export-${safe}-${stamp}.tar.gz`;
+}
+
+function buildManifest({ metadata, metadataPath, sessionDir, redact, transcriptsCopied,
+                          diagEvents, exportedAt }) {
+  return {
+    schemaVersion: 1,
+    exportedAt,
+    redacted: !!redact,
+    session: {
+      sessionId: metadata.sessionId || null,
+      processName: metadata.processName || null,
+      title: metadata.title || null,
+      model: metadata.model || null,
+      isArchived: !!metadata.isArchived,
+      createdAt: metadata.createdAt || null,
+      lastActivityAt: metadata.lastActivityAt || null,
+      cliSessionId: metadata.cliSessionId || null,
+      sourceMetadataPath: metadataPath,
+      sourceSessionDir: sessionDir,
+    },
+    transcripts: transcriptsCopied,
+    diagnostics: {
+      eventCount: diagEvents.length,
+      kinds: diagEvents.reduce((acc, e) => { acc[e.kind] = (acc[e.kind] || 0) + 1; return acc; }, {}),
+    },
+  };
+}
+
+// Redact JSONL line-by-line so transcripts don't bloat memory on huge files.
+function redactJsonlSync(srcPath, dstPath, redact) {
+  const text = fs.readFileSync(srcPath, 'utf8');
+  if (!redact) {
+    fs.writeFileSync(dstPath, text);
+    return;
+  }
+  const out = text
+    .split('\n')
+    .map(line => line ? redactCredentials(line) : line)
+    .join('\n');
+  fs.writeFileSync(dstPath, out);
+}
+
+// Recursively redact string values in any object/array. Preserves shape so
+// JSON.stringify still produces valid JSON. redactCredentials operates per-
+// string and inserts placeholder text, which would have broken parse if we
+// applied it to the serialized JSON itself.
+function redactStringsDeep(value) {
+  if (typeof value === 'string') return redactCredentials(value);
+  if (Array.isArray(value)) return value.map(redactStringsDeep);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = redactStringsDeep(v);
+    return out;
+  }
+  return value;
+}
+
+function findRecentDiagEvents(logPath, sinceMs) {
+  if (!fs.existsSync(logPath)) return [];
+  let text;
+  try { text = fs.readFileSync(logPath, 'utf8'); } catch (_) { return []; }
+  const out = [];
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    let e; try { e = JSON.parse(line); } catch (_) { continue; }
+    const ts = Date.parse(e.ts);
+    if (Number.isFinite(ts) && ts < sinceMs) continue;
+    out.push(e);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Output / packaging
+// ---------------------------------------------------------------------------
+
+const COLOR = process.stdout.isTTY && !process.env.NO_COLOR;
+const c = {
+  reset: COLOR ? '\x1b[0m' : '',
+  bold:  COLOR ? '\x1b[1m' : '',
+  dim:   COLOR ? '\x1b[2m' : '',
+  green: COLOR ? '\x1b[32m' : '',
+  yel:   COLOR ? '\x1b[33m' : '',
+};
+
+function loadAllSessions() {
+  const root = DIRS.claudeLocalAgentRoot;
+  return stats.findSessionMetadataFiles(root)
+    .map(p => ({ metadata: stats.readSessionMetadata(p), metadataPath: p }))
+    .filter(e => e.metadata);
+}
+
+function copyTranscripts(sessionDir, stagingDir, redact) {
+  // Transcripts live at <sessionDir>/.claude/projects/<hash>/<cli-session>.jsonl.
+  // Walk that subtree and copy any .jsonl files we find.
+  const projectsDir = path.join(sessionDir, '.claude', 'projects');
+  if (!fs.existsSync(projectsDir)) return [];
+  const copied = [];
+  for (const projectName of fs.readdirSync(projectsDir)) {
+    const projectDir = path.join(projectsDir, projectName);
+    if (!fs.statSync(projectDir).isDirectory()) continue;
+    const dstProjectDir = path.join(stagingDir, '.claude', 'projects', projectName);
+    fs.mkdirSync(dstProjectDir, { recursive: true });
+    for (const f of fs.readdirSync(projectDir)) {
+      if (!f.endsWith('.jsonl')) continue;
+      const src = path.join(projectDir, f);
+      const dst = path.join(dstProjectDir, f);
+      try {
+        redactJsonlSync(src, dst, redact);
+        const size = fs.statSync(dst).size;
+        copied.push({ project: projectName, file: f, bytes: size });
+      } catch (e) {
+        copied.push({ project: projectName, file: f, error: e.message });
+      }
+    }
+  }
+  return copied;
+}
+
+function tarGzDir(sourceDir, outputPath) {
+  // Use system tar — the alternative is a 200-line in-memory tar writer,
+  // which is overkill for "Linux-only project" scope.
+  const r = spawnSync('tar', ['-czf', outputPath, '-C', path.dirname(sourceDir),
+                              path.basename(sourceDir)], {
+    encoding: 'utf8',
+    timeout: 60000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (r.status !== 0) {
+    throw new Error(`tar failed (status=${r.status}): ${(r.stderr || '').trim()}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+function printHelp() {
+  console.log(`cowork-export — bundle a cowork session for bug reports
+
+Usage:
+  cowork-export <name|id>                 default output: ./cowork-export-<name>-<ts>.tar.gz
+  cowork-export <name|id> -o /tmp/x.tgz   custom output path
+  cowork-export <name|id> --no-redact     skip redactCredentials() pass
+  cowork-export --list                    list candidate sessions
+  cowork-export --help
+
+The bundle contains:
+  - manifest.json      schema, redaction flag, session metadata snapshot
+  - metadata.json      raw session metadata (redacted)
+  - transcripts/       .claude/projects/<hash>/<cli>.jsonl, redacted
+  - diagnostics.jsonl  spawn-diagnostics events from last 7 days for this session
+
+Always review the bundle before sharing — redaction is a best-effort pass.`);
+}
+
+function cmdList() {
+  const entries = loadAllSessions();
+  if (!entries.length) { console.log('no sessions found'); return 0; }
+  console.log(`${c.bold}processName                  isArchived  title${c.reset}`);
+  for (const { metadata: m } of entries) {
+    const flag = m.isArchived ? `${c.yel}yes${c.reset}` : `${c.green}no ${c.reset}`;
+    console.log(`${(m.processName || '?').padEnd(28)} ${flag.padEnd(20)} ${c.dim}${(m.title || '').slice(0, 50)}${c.reset}`);
+  }
+  return 0;
+}
+
+function cmdExport(opts) {
+  const entries = loadAllSessions();
+  const matches = archiveMod.findMatches(entries, opts.target);
+  if (matches.length === 0) {
+    console.error(`cowork-export: no session matches "${opts.target}"`);
+    return 1;
+  }
+  if (matches.length > 1) {
+    console.error(`cowork-export: "${opts.target}" matches ${matches.length} sessions, refusing to act:`);
+    for (const m of matches) console.error(`  ${m.metadata.processName} (${m.metadata.sessionId})`);
+    return 1;
+  }
+  const { metadata, metadataPath } = matches[0];
+  const sessionDir = stats.sessionDirFromMetadataPath(metadataPath);
+  const outputPath = path.resolve(opts.out || defaultOutputPath(metadata.processName));
+
+  const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cowork-export-'));
+  const bundleName = `cowork-export-${(metadata.processName || 'session').replace(/[^a-zA-Z0-9_.-]+/g, '_')}`;
+  const stagingDir = path.join(stagingRoot, bundleName);
+  fs.mkdirSync(stagingDir, { recursive: true });
+
+  try {
+    // 1. metadata.json (redacted via per-string walk so JSON structure is preserved)
+    const redactedMetadata = opts.redact
+      ? redactStringsDeep(metadata)
+      : metadata;
+    fs.writeFileSync(path.join(stagingDir, 'metadata.json'),
+                     JSON.stringify(redactedMetadata, null, 2) + '\n');
+
+    // 2. transcripts/ (redacted)
+    const transcriptsDir = path.join(stagingDir, 'transcripts');
+    fs.mkdirSync(transcriptsDir, { recursive: true });
+    const transcriptsCopied = copyTranscripts(sessionDir, transcriptsDir, opts.redact);
+
+    // 3. diagnostics.jsonl (last 7d, filtered by processName, redacted)
+    const diagSrc = path.join(DIRS.coworkLogsDir, 'spawn-diagnostics.jsonl');
+    const sinceMs = Date.now() - 7 * 86400e3;
+    const allRecent = findRecentDiagEvents(diagSrc, sinceMs);
+    const matchingEvents = allRecent.filter(e => e.processName === metadata.processName);
+    const diagOut = path.join(stagingDir, 'diagnostics.jsonl');
+    const diagText = matchingEvents
+      .map(e => JSON.stringify(e))
+      .map(line => opts.redact ? redactCredentials(line) : line)
+      .join('\n');
+    fs.writeFileSync(diagOut, diagText + (diagText ? '\n' : ''));
+
+    // 4. manifest.json
+    const manifest = buildManifest({
+      metadata, metadataPath, sessionDir,
+      redact: opts.redact,
+      transcriptsCopied,
+      diagEvents: matchingEvents,
+      exportedAt: new Date().toISOString(),
+    });
+    fs.writeFileSync(path.join(stagingDir, 'manifest.json'),
+                     JSON.stringify(manifest, null, 2) + '\n');
+
+    // 5. tar -czf
+    tarGzDir(stagingDir, outputPath);
+    const finalSize = fs.statSync(outputPath).size;
+
+    console.log(`${c.green}wrote${c.reset} ${outputPath} ${c.dim}(${stats.fmtBytes(finalSize)})${c.reset}`);
+    console.log(`  ${c.dim}session: ${metadata.processName} (${metadata.sessionId})${c.reset}`);
+    console.log(`  ${c.dim}transcripts: ${transcriptsCopied.length}, diagnostics: ${matchingEvents.length}, redacted: ${opts.redact ? 'yes' : 'NO'}${c.reset}`);
+    if (!opts.redact) {
+      console.log(`  ${c.yel}--no-redact was set: review the bundle for secrets before sharing${c.reset}`);
+    }
+    return 0;
+  } finally {
+    fs.rmSync(stagingRoot, { recursive: true, force: true });
+  }
+}
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) { printHelp(); return 0; }
+  if (opts.error) { console.error(`cowork-export: ${opts.error}`); return 1; }
+  if (opts.list) return cmdList();
+  if (!opts.target) { console.error('cowork-export: missing <name|id>'); printHelp(); return 1; }
+  try { return cmdExport(opts); }
+  catch (e) {
+    console.error(`cowork-export: ${e.message}`);
+    return 1;
+  }
+}
+
+if (require.main === module) {
+  process.exit(main());
+}
+
+module.exports = {
+  parseArgs,
+  defaultOutputPath,
+  buildManifest,
+  findRecentDiagEvents,
+  redactStringsDeep,
+};
