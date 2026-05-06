@@ -42,9 +42,16 @@ const TAGS = {
 };
 
 const summary = { ok: 0, warn: 0, fail: 0 };
+// Accumulator of structured results — populated regardless of mode so
+// --json can emit them at the end and text mode can also use them.
+const results = []; // [{ section, level, label, detail }]
+let _currentSection = null;
+let _jsonMode = false;
 
 function emit(level, label, detail) {
   summary[level] += 1;
+  results.push({ section: _currentSection, level, label, detail: detail || '' });
+  if (_jsonMode) return;
   const line = `${TAGS[level]} ${c.bold}${label}${c.reset}` + (detail ? ` — ${detail}` : '');
   console.log(line);
 }
@@ -53,6 +60,8 @@ function warn(label, detail) { emit('warn', label, detail); }
 function fail(label, detail) { emit('fail', label, detail); }
 
 function section(name) {
+  _currentSection = name;
+  if (_jsonMode) return;
   console.log(`\n${c.bold}${c.cyan}== ${name} ==${c.reset}`);
 }
 
@@ -172,6 +181,51 @@ function classifyFingerprintStatus(parsed) {
   return 'unknown';
 }
 
+// Walk the local-agent-mode-sessions tree looking for orphans:
+//   - metadata file local_<uuid>.json with no companion local_<uuid>/ dir
+//   - local_<uuid>/ dir with no companion local_<uuid>.json file
+// Both forms are "broken half-state" left over from a partial delete or
+// manual cleanup. We do NOT touch anything here — just report what we
+// find so the user (or cowork-purge) can decide.
+//
+// Pure: takes a directory walker. Default uses fs but tests inject.
+function findOrphans(rootDir, fsImpl) {
+  fsImpl = fsImpl || fs;
+  const out = { orphanMetadata: [], orphanDirs: [] };
+  let userIds;
+  try { userIds = fsImpl.readdirSync(rootDir, { withFileTypes: true }); } catch (_) { return out; }
+  for (const userEntry of userIds) {
+    if (!userEntry.isDirectory() || userEntry.name.startsWith('.')) continue;
+    if (userEntry.name === 'sessions' || userEntry.name === 'skills-plugin') continue;
+    const userDir = path.join(rootDir, userEntry.name);
+    let orgs;
+    try { orgs = fsImpl.readdirSync(userDir, { withFileTypes: true }); } catch (_) { continue; }
+    for (const orgEntry of orgs) {
+      if (!orgEntry.isDirectory()) continue;
+      const orgDir = path.join(userDir, orgEntry.name);
+      let entries;
+      try { entries = fsImpl.readdirSync(orgDir, { withFileTypes: true }); } catch (_) { continue; }
+      const metadataNames = new Set();
+      const dirNames = new Set();
+      for (const e of entries) {
+        if (e.isFile() && /^local_[0-9a-f-]{8,}\.json$/.test(e.name)) {
+          metadataNames.add(e.name.replace(/\.json$/, ''));
+        }
+        if (e.isDirectory() && /^local_[0-9a-f-]{8,}$/.test(e.name)) {
+          dirNames.add(e.name);
+        }
+      }
+      for (const name of metadataNames) {
+        if (!dirNames.has(name)) out.orphanMetadata.push(path.join(orgDir, name + '.json'));
+      }
+      for (const name of dirNames) {
+        if (!metadataNames.has(name)) out.orphanDirs.push(path.join(orgDir, name));
+      }
+    }
+  }
+  return out;
+}
+
 function summarizeDiagnostics(events) {
   const counts = {};
   let mostRecentAuthRejected = null;
@@ -195,7 +249,7 @@ function checkClaudeBinary() {
   if (!found) {
     fail('claude binary not found',
          'looked in $CLAUDE_CODE_PATH, ~/.local/bin, ~/.npm-global/bin, /usr/local/bin, /usr/bin');
-    console.log(`     ${c.dim}install with: npm install -g @anthropic-ai/claude-code${c.reset}`);
+    if (!_jsonMode) console.log(`     ${c.dim}install with: npm install -g @anthropic-ai/claude-code${c.reset}`);
     return;
   }
   ok('claude binary found', `${found.path} (via ${found.source})`);
@@ -398,12 +452,36 @@ function checkRecentDiagnostics() {
   if (mostRecentAuthRejected) {
     fail('auth rejection detected in last 24h',
          `relogin in the Claude Desktop app may help; snippet: "${mostRecentAuthRejected.snippet || ''}"`);
-    console.log(`     ${c.dim}${summaryParts.join(', ')}${c.reset}`);
+    if (!_jsonMode) console.log(`     ${c.dim}${summaryParts.join(', ')}${c.reset}`);
   } else if (counts.exit_nonzero || counts.spawn_proc_error || counts.spawn_throw) {
     warn('spawn errors recorded in last 24h', summaryParts.join(', '));
-    console.log(`     ${c.dim}log: ${logPath}${c.reset}`);
+    if (!_jsonMode) console.log(`     ${c.dim}log: ${logPath}${c.reset}`);
   } else {
     ok('diagnostics log healthy', summaryParts.join(', '));
+  }
+}
+
+function checkOrphans() {
+  section('Orphan sessions (metadata ↔ storage dir mismatch)');
+  const root = DIRS.claudeLocalAgentRoot;
+  if (!fs.existsSync(root)) {
+    ok('local-agent-mode-sessions tree absent', 'nothing to check');
+    return;
+  }
+  const { orphanMetadata, orphanDirs } = findOrphans(root);
+  if (orphanMetadata.length === 0 && orphanDirs.length === 0) {
+    ok('no orphans');
+    return;
+  }
+  if (orphanMetadata.length > 0) {
+    warn(`${orphanMetadata.length} metadata file(s) without a storage dir`,
+         orphanMetadata.length === 1 ? orphanMetadata[0]
+                                     : `e.g. ${orphanMetadata[0]} (and ${orphanMetadata.length - 1} more)`);
+  }
+  if (orphanDirs.length > 0) {
+    warn(`${orphanDirs.length} storage dir(s) without metadata`,
+         orphanDirs.length === 1 ? orphanDirs[0]
+                                 : `e.g. ${orphanDirs[0]} (and ${orphanDirs.length - 1} more)`);
   }
 }
 
@@ -426,9 +504,33 @@ function checkLaunchScript() {
 // Main
 // ---------------------------------------------------------------------------
 
+function parseDoctorArgs(argv) {
+  const out = { json: false, help: false };
+  for (const a of argv) {
+    if (a === '-h' || a === '--help') out.help = true;
+    else if (a === '--json') out.json = true;
+    else { console.error(`cowork-doctor: unknown arg: ${a}`); out.help = true; }
+  }
+  return out;
+}
+
 function main() {
-  console.log(`${c.bold}cowork-doctor${c.reset} — read-only health check\n` +
-              `${c.dim}HOME=${HOME}${c.reset}`);
+  const opts = parseDoctorArgs(process.argv.slice(2));
+  if (opts.help) {
+    console.log(`cowork-doctor — read-only health check
+
+Usage: cowork-doctor [--json]
+
+  --json   emit structured output { summary, results: [{section,level,label,detail}] }
+           suitable for monitoring / scripting; suppresses human formatting`);
+    process.exit(0);
+  }
+  _jsonMode = opts.json;
+
+  if (!_jsonMode) {
+    console.log(`${c.bold}cowork-doctor${c.reset} — read-only health check\n` +
+                `${c.dim}HOME=${HOME}${c.reset}`);
+  }
 
   checkClaudeBinary();
   checkPath();
@@ -438,12 +540,21 @@ function main() {
   checkLaunchScript();
   checkAsarFingerprint();
   checkNotifyTailUnit();
+  checkOrphans();
   checkRecentDiagnostics();
 
-  console.log(`\n${c.bold}summary:${c.reset} ` +
-              `${c.green}${summary.ok} ok${c.reset}, ` +
-              `${c.yel}${summary.warn} warn${c.reset}, ` +
-              `${c.red}${summary.fail} fail${c.reset}`);
+  if (_jsonMode) {
+    console.log(JSON.stringify({
+      home: HOME,
+      summary: { ok: summary.ok, warn: summary.warn, fail: summary.fail },
+      results,
+    }, null, 2));
+  } else {
+    console.log(`\n${c.bold}summary:${c.reset} ` +
+                `${c.green}${summary.ok} ok${c.reset}, ` +
+                `${c.yel}${summary.warn} warn${c.reset}, ` +
+                `${c.red}${summary.fail} fail${c.reset}`);
+  }
 
   process.exit(summary.fail > 0 ? 1 : 0);
 }
@@ -459,4 +570,6 @@ module.exports = {
   pathContainsLocalBin,
   classifySystemdStatus,
   classifyFingerprintStatus,
+  parseDoctorArgs,
+  findOrphans,
 };
