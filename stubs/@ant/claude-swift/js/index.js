@@ -49,6 +49,10 @@ const { createSessionsApi } = require('../../../../cowork/sessions_api.js');
 const { createSessionOrchestrator } = require('../../../../cowork/session_orchestrator.js');
 const { redactCredentials } = require('../../../../cowork/credential_classifier.js');
 const {
+  createSpawnDiagnostics,
+  detectAuthRejection,
+} = require('../../../../cowork/spawn_diagnostics.js');
+const {
   extractCliSessionId,
   getIgnoredSdkMessageType,
   hasAssistantResponse,
@@ -105,6 +109,15 @@ function trace(msg) {
 }
 trace("=== MODULE LOADING ===");
 trace("Trace IO logging: " + (TRACE_IO ? "enabled (CLAUDE_COWORK_TRACE_IO=1)" : "disabled"));
+
+// Structured spawn diagnostics — JSONL log of spawn lifecycle errors and
+// auth-shaped failures, for surfacing to UI / debugging without grepping the
+// noisier trace log. See stubs/cowork/spawn_diagnostics.js.
+const SPAWN_DIAG = createSpawnDiagnostics({
+  logPath: path.join(LOG_DIR, 'spawn-diagnostics.jsonl'),
+  trace,
+  redact: redactForLogs,
+});
 
 const { filterEnv: _filterEnv } = require('../../../../cowork/env_filter.js');
 
@@ -1552,6 +1565,13 @@ class SwiftAddonStub extends EventEmitter {
       return this._startManagedProcess(processState);
     } catch (err) {
       console.error('[claude-swift] spawn error:', err);
+      SPAWN_DIAG.record(SPAWN_DIAG.KIND.SPAWN_THROW, {
+        processId: id,
+        processName,
+        command,
+        message: err && err.message ? err.message : String(err),
+        code: err && err.code,
+      });
       if (this._onError) this._onError(id, err.message, err.stack);
       throw err;
     }
@@ -1707,6 +1727,22 @@ class SwiftAddonStub extends EventEmitter {
       }
       console.log('[claude-swift] Process ' + processState.id + ' exited: code=' + code + ' signal=' + signal);
       trace('Process ' + processState.id + ' exited: code=' + code + ' signal=' + signal);
+      if (signal) {
+        SPAWN_DIAG.record(SPAWN_DIAG.KIND.EXIT_SIGNALED, {
+          processId: processState.id,
+          processName: processState.processName,
+          signal,
+          code,
+        });
+      } else if (typeof code === 'number' && code !== 0) {
+        SPAWN_DIAG.record(SPAWN_DIAG.KIND.EXIT_NONZERO, {
+          processId: processState.id,
+          processName: processState.processName,
+          code,
+          hadFirstResponse: processState.hadFirstResponse,
+          completedSuccessfully: processState.completedSuccessfully,
+        });
+      }
       if (self._handleFlatlineRetry(processState, proc, code, signal || '')) {
         return;
       }
@@ -1736,6 +1772,13 @@ class SwiftAddonStub extends EventEmitter {
     });
     proc.on('error', function(err) {
       console.error('[claude-swift] Process ' + processState.id + ' error:', err);
+      SPAWN_DIAG.record(SPAWN_DIAG.KIND.SPAWN_PROC_ERROR, {
+        processId: processState.id,
+        processName: processState.processName,
+        command: processState.command,
+        message: err && err.message ? err.message : String(err),
+        code: err && err.code,
+      });
       if (self._onError) self._onError(processState.id, err.message, err.stack);
     });
   }
@@ -1762,6 +1805,16 @@ class SwiftAddonStub extends EventEmitter {
     }
     if (isSuccessfulResult(parsed)) {
       processState.completedSuccessfully = true;
+    }
+    // Read-only auth detection: record the event but do NOT mutate the
+    // auth flow. Per CLAUDE.md the OAuth handling in the CLI is fragile
+    // and "DO NOT CHANGE"; here we only signal that a relogin may help.
+    const authReject = detectAuthRejection(parsed);
+    if (authReject) {
+      SPAWN_DIAG.record(SPAWN_DIAG.KIND.AUTH_REJECTED, {
+        processId: processState.id,
+        snippet: authReject.snippet,
+      });
     }
     if (
       processState.attemptedResume &&
