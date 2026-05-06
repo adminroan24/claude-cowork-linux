@@ -53,6 +53,10 @@ const {
   detectAuthRejection,
 } = require('../../../../cowork/spawn_diagnostics.js');
 const {
+  classifyExpiry: classifyTokenExpiry,
+  formatRemaining: formatTokenRemaining,
+} = require('../../../../cowork/token_inspector.js');
+const {
   extractCliSessionId,
   getIgnoredSdkMessageType,
   hasAssistantResponse,
@@ -1528,6 +1532,27 @@ class SwiftAddonStub extends EventEmitter {
         const oauthVal = envVars.CLAUDE_CODE_OAUTH_TOKEN;
         if (typeof oauthVal === 'string') {
           trace('spawn OAUTH_TOKEN: present (len=' + oauthVal.length + ')');
+          // Read-only JWT exp inspection. classifyTokenExpiry NEVER returns
+          // any part of the token — only the exp timestamp and remaining ms.
+          // Opaque (non-JWT) tokens yield null and we silently move on.
+          const expCheck = classifyTokenExpiry(oauthVal);
+          if (expCheck && expCheck.status === 'expired') {
+            SPAWN_DIAG.record(SPAWN_DIAG.KIND.TOKEN_EXPIRED, {
+              processId: id,
+              processName,
+              expMs: expCheck.expMs,
+            });
+            trace('OAUTH_TOKEN already expired (exp=' + new Date(expCheck.expMs).toISOString() + ')');
+          } else if (expCheck && expCheck.status === 'expiring_soon') {
+            SPAWN_DIAG.record(SPAWN_DIAG.KIND.TOKEN_EXPIRING_SOON, {
+              processId: id,
+              processName,
+              expMs: expCheck.expMs,
+              remainingMs: expCheck.remainingMs,
+              remaining: formatTokenRemaining(expCheck.remainingMs),
+            });
+            trace('OAUTH_TOKEN expires in ' + formatTokenRemaining(expCheck.remainingMs));
+          }
         }
       }
       trace('spawn envVars keys from asar: ' + Object.keys(envVars).join(', '));

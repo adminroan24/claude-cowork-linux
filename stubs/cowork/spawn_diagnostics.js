@@ -27,6 +27,8 @@ const KIND = Object.freeze({
   EXIT_NONZERO: 'exit_nonzero',         // process exited with non-zero status
   EXIT_SIGNALED: 'exit_signaled',       // process killed by signal
   AUTH_REJECTED: 'auth_rejected',       // CLI emitted an auth/401-flavoured result
+  TOKEN_EXPIRING_SOON: 'token_expiring_soon', // OAuth JWT exp claim within threshold
+  TOKEN_EXPIRED: 'token_expired',       // OAuth JWT exp claim already in the past
 });
 
 function createSpawnDiagnostics(opts) {
