@@ -1234,6 +1234,22 @@ Module.prototype.require = function(id) {
     }
     installLinuxMenuInterceptors(module);
 
+    // ── macOS NSUserActivity stubs for Linux ────────────────────────────
+    // We spoof process.platform === 'darwin', so the asar takes macOS code
+    // paths that call NSUserActivity-related Electron app APIs (Handoff).
+    // These methods don't exist on Linux Electron — install no-op shims to
+    // prevent TypeError: app.invalidateCurrentActivity is not a function.
+    try {
+      const _nsActivityApp = resolveElectronApp(module);
+      if (_nsActivityApp) {
+        for (const _m of ['invalidateCurrentActivity', 'setUserActivity', 'updateCurrentActivity', 'resignCurrentActivity']) {
+          if (typeof _nsActivityApp[_m] !== 'function') {
+            _nsActivityApp[_m] = function() {};
+          }
+        }
+      }
+    } catch (_) {}
+
     // ── Portal GlobalShortcuts (Wayland) ────────────────────────────────
     // Electron's globalShortcut.register() uses X11 XGrabKey which silently
     // fails on Wayland. Wrap it to route through xdg-desktop-portal instead.
