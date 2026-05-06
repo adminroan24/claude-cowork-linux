@@ -133,7 +133,45 @@ function readDiagnostics(logPath, withinMs) {
   return events;
 }
 
-// Exposed for unit tests — pure, no FS access.
+// Exposed for unit tests — pure, all three helpers below are FS-free.
+
+// Returns true if homeDir + '/.local/bin' (with or without trailing slash)
+// is a member of the colon-separated $PATH. Tolerates trailing slashes and
+// duplicates. Used by checkPath().
+function pathContainsLocalBin(pathEnv, homeDir) {
+  if (typeof pathEnv !== 'string' || !pathEnv) return false;
+  if (typeof homeDir !== 'string' || !homeDir) return false;
+  const target = homeDir.replace(/\/+$/, '') + '/.local/bin';
+  for (const part of pathEnv.split(':')) {
+    if (!part) continue;
+    if (part.replace(/\/+$/, '') === target) return true;
+  }
+  return false;
+}
+
+// Maps systemctl --user is-active / is-enabled output (whatever combination)
+// into a single status verdict for the doctor row. Pure: takes the two
+// already-trimmed stdout strings.
+function classifySystemdStatus(activeOut, enabledOut) {
+  const active = (activeOut || '').trim();
+  const enabled = (enabledOut || '').trim();
+  if (active === 'active' && enabled === 'enabled') return 'active+enabled';
+  if (active === 'active' && enabled !== 'enabled') return 'active+not-enabled';
+  if (active === 'inactive' && enabled === 'enabled') return 'enabled+inactive';
+  if (enabled === 'not-found' || active === 'inactive' && enabled === 'disabled') return 'not-installed';
+  if (enabled === '' && active === '') return 'not-installed';
+  return `${active || '?'}/${enabled || '?'}`;
+}
+
+// Map a fingerprint JSON status field into a doctor verdict. Returns one of:
+// 'unchanged' | 'first-run' | 'drift' | 'no-extraction' | 'unknown'.
+function classifyFingerprintStatus(parsed) {
+  if (!parsed || typeof parsed !== 'object') return 'unknown';
+  const s = parsed.status;
+  if (s === 'unchanged' || s === 'first-run' || s === 'drift' || s === 'no-extraction') return s;
+  return 'unknown';
+}
+
 function summarizeDiagnostics(events) {
   const counts = {};
   let mostRecentAuthRejected = null;
@@ -254,6 +292,84 @@ function checkSessionsSymlink() {
   ok('/sessions symlink', `→ ${target}`);
 }
 
+function checkPath() {
+  section('PATH includes ~/.local/bin');
+  if (pathContainsLocalBin(process.env.PATH || '', HOME)) {
+    ok('PATH contains ~/.local/bin', 'shell can find ~/.local/bin/claude directly');
+  } else {
+    warn('~/.local/bin is not in PATH',
+         'shell cannot run "claude" without an absolute path; cowork itself is fine');
+  }
+}
+
+function checkNotifyTailUnit() {
+  section('cowork-notify-tail.service (systemd user unit)');
+  // is-active reports active|inactive|failed|... ; is-enabled reports
+  // enabled|disabled|not-found|... If systemctl is missing entirely we just
+  // report that and move on.
+  if (!whichBin('systemctl')) {
+    warn('systemctl not present', 'skipping unit checks');
+    return;
+  }
+  const activeR = spawnSync('systemctl', ['--user', 'is-active', 'cowork-notify-tail.service'],
+                            { encoding: 'utf8' });
+  const enabledR = spawnSync('systemctl', ['--user', 'is-enabled', 'cowork-notify-tail.service'],
+                             { encoding: 'utf8' });
+  // is-active / is-enabled return non-zero when not active/enabled, but we
+  // care about the stdout label not the status.
+  const verdict = classifySystemdStatus(activeR.stdout, enabledR.stdout);
+  if (verdict === 'active+enabled') {
+    ok('cowork-notify-tail unit', 'active and enabled');
+  } else if (verdict === 'active+not-enabled') {
+    warn('cowork-notify-tail unit', 'active but not enabled — will not start on next login');
+  } else if (verdict === 'enabled+inactive') {
+    warn('cowork-notify-tail unit', 'enabled but not active right now');
+  } else if (verdict === 'not-installed') {
+    warn('cowork-notify-tail unit not installed',
+         'see docs/cowork-notify-tail.service for installation steps');
+  } else {
+    warn('cowork-notify-tail unit', `state=${verdict}`);
+  }
+}
+
+function checkAsarFingerprint() {
+  section('Asar fingerprint (upstream drift)');
+  const fp = path.join(__dirname, 'cowork-asar-fingerprint');
+  if (!fs.existsSync(fp)) {
+    warn('cowork-asar-fingerprint missing', fp);
+    return;
+  }
+  const r = spawnSync(fp, ['--no-update', '--json'], {
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  if (r.status !== 0 || !r.stdout) {
+    warn('fingerprint check did not run cleanly', (r.stderr || '').trim().split('\n')[0] || `status=${r.status}`);
+    return;
+  }
+  let parsed;
+  try { parsed = JSON.parse(r.stdout); } catch (_) {
+    warn('fingerprint output unparseable', '');
+    return;
+  }
+  const verdict = classifyFingerprintStatus(parsed);
+  if (verdict === 'unchanged') {
+    ok('asar unchanged since last baseline');
+  } else if (verdict === 'first-run') {
+    ok('asar fingerprint baseline not yet recorded',
+       'will be captured on next launch.sh run');
+  } else if (verdict === 'no-extraction') {
+    ok('linux-app-extracted/ not present',
+       'fingerprint check waits until install/launch extracts the asar');
+  } else if (verdict === 'drift') {
+    fail('asar drift detected',
+         'an upstream Claude Desktop update may have shifted internals; ' +
+         'run the test suite and verify cowork end-to-end');
+  } else {
+    warn('asar fingerprint status', `unrecognized status: ${parsed.status}`);
+  }
+}
+
 function checkRecentDiagnostics() {
   section('Recent spawn diagnostics (last 24h)');
   const logPath = path.join(DIRS.coworkLogsDir, 'spawn-diagnostics.jsonl');
@@ -315,10 +431,13 @@ function main() {
               `${c.dim}HOME=${HOME}${c.reset}`);
 
   checkClaudeBinary();
+  checkPath();
   checkSecretService();
   checkStateDirs();
   checkSessionsSymlink();
   checkLaunchScript();
+  checkAsarFingerprint();
+  checkNotifyTailUnit();
   checkRecentDiagnostics();
 
   console.log(`\n${c.bold}summary:${c.reset} ` +
@@ -337,4 +456,7 @@ module.exports = {
   // Exported for unit testing — pure logic only.
   summarizeDiagnostics,
   findClaudeBinary,
+  pathContainsLocalBin,
+  classifySystemdStatus,
+  classifyFingerprintStatus,
 };
