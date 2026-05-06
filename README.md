@@ -536,6 +536,7 @@ flag listings.
 | `./cowork-stats` | Session + diagnostics dashboard — totals, recently-active sessions with err counts and disk usage, per-day spawn-event breakdown | read-only; default 7-day window |
 | `./cowork-asar-fingerprint` | Records SHA-256 of `linux-app-extracted/index.js` so a Claude Desktop update that shifts the asar surfaces as drift before it bites | read-only; auto-wired into `launch.sh` as a quiet preflight |
 | `./cowork-notify-tail` | Tails `spawn-diagnostics.jsonl` and pops `notify-send` for `auth_rejected` (and any other kinds you opt into via `--kinds`) | read-only; falls back to stdout if `notify-send` is missing |
+| `./cowork-archive` | Toggle the `isArchived` flag on sessions by name, or bulk-archive everything idle past a threshold | mutating; bulk-archive is **dry-run by default** |
 | `./cowork-purge` | Cleans up archived sessions older than N days, with size preview before delete | **dry-run by default** — `--apply` is required to actually delete |
 
 Diagnostic events live at `~/.local/state/claude-cowork/logs/spawn-diagnostics.jsonl`
@@ -558,9 +559,12 @@ systemctl --user enable --now cowork-notify-tail.service
 ./cowork-doctor                    # quick triage
 ./cowork-stats --days 30           # see which session is misbehaving (err:N column)
 
-# Disk reclamation (try the dry-run first!)
-./cowork-purge --older-than=60d    # dry-run, lists candidates with sizes
-./cowork-purge --older-than=60d --apply  # actually delete; audit at purge.log
+# Lifecycle: archive idle, then purge archived
+./cowork-archive list                       # see flag state per session
+./cowork-archive idle --older-than=30d      # dry-run: list idle candidates
+./cowork-archive idle --older-than=30d --apply
+./cowork-purge --older-than=60d             # dry-run, lists candidates with sizes
+./cowork-purge --older-than=60d --apply     # actually delete; audit at purge.log
 ```
 
 ---

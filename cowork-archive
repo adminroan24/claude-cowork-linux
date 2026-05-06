@@ -1,0 +1,382 @@
+#!/usr/bin/env node
+'use strict';
+
+// cowork-archive — toggle the isArchived flag on a cowork session, by
+// processName (the friendly slug like "nice-zen-galileo") or sessionId.
+//
+// Why a CLI: the asar UI archives sessions one-by-one. For scripted
+// lifecycle ("archive everything idle for 30d, purge after 60d") we need
+// a non-interactive path. This tool gives you that without touching any
+// other field of the metadata.
+//
+// Mutating but minimal-blast-radius:
+//   - Single-field flip (isArchived). lastActivityAt and the rest are
+//     left untouched, so the asar's session list keeps its sort order.
+//   - Atomic write via .tmp + rename, with the _checksum field recomputed
+//     so the session_store still trusts the file on next hydration.
+//   - Reads ALL local_*.json under DIRS.claudeLocalAgentRoot and refuses
+//     to act if a name matches more than one session (no silent picks).
+//   - All actions append to ~/.local/state/claude-cowork/logs/archive.log.
+//
+// USAGE:
+//   cowork-archive list                      # show all sessions and their flag
+//   cowork-archive set <name|id> on          # archive a session
+//   cowork-archive set <name|id> off         # un-archive
+//   cowork-archive idle --older-than=30d     # archive everything idle past N
+//   cowork-archive idle --older-than=30d --apply  # default for `idle` is dry-run
+
+const fs = require('fs');
+const path = require('path');
+
+const { createDirs } = require('./stubs/cowork/dirs.js');
+const { computeMetadataChecksum } = require('./stubs/cowork/session_store.js');
+const stats = require('./cowork-stats');
+
+const DIRS = createDirs();
+
+// ---------------------------------------------------------------------------
+// argv
+// ---------------------------------------------------------------------------
+
+function parseDuration(spec) {
+  if (typeof spec !== 'string' || !spec) return null;
+  const m = /^(\d+)([dhwm])$/.exec(spec.trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 10);
+  const factor = { h: 3600e3, d: 86400e3, w: 7 * 86400e3, m: 30 * 86400e3 }[m[2]];
+  return n * factor;
+}
+
+function parseArgs(argv) {
+  const out = {
+    command: null,
+    target: null,
+    flag: null,
+    olderThanMs: null,
+    apply: false,
+    json: false,
+    help: false,
+    error: null,
+  };
+  if (!argv.length || argv[0] === '-h' || argv[0] === '--help') {
+    out.help = true;
+    return out;
+  }
+  out.command = argv[0];
+  const rest = argv.slice(1);
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const a = rest[i];
+    if (a === '--apply') out.apply = true;
+    else if (a === '--json') out.json = true;
+    else if (a === '--older-than') {
+      const d = parseDuration(rest[++i]);
+      if (d == null) { out.error = 'invalid --older-than'; break; }
+      out.olderThanMs = d;
+    } else if (a.startsWith('--older-than=')) {
+      const d = parseDuration(a.slice('--older-than='.length));
+      if (d == null) { out.error = 'invalid --older-than'; break; }
+      out.olderThanMs = d;
+    } else if (out.command === 'set') {
+      // positional: <target> <flag>
+      if (out.target === null) out.target = a;
+      else if (out.flag === null) out.flag = a;
+      else out.error = `unexpected positional after target+flag: ${a}`;
+    } else {
+      out.error = `unknown arg: ${a}`;
+      break;
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (exported)
+// ---------------------------------------------------------------------------
+
+function parseFlagOnOff(s) {
+  const v = String(s || '').toLowerCase();
+  if (v === 'on' || v === 'true' || v === '1' || v === 'yes')  return true;
+  if (v === 'off' || v === 'false' || v === '0' || v === 'no') return false;
+  return null;
+}
+
+// Find sessions matching a target string. Matches on processName exactly,
+// then sessionId exactly, then processName with a leading "local_" stripped.
+// Returns ALL matches so the caller can refuse on ambiguity.
+function findMatches(entries, target) {
+  if (typeof target !== 'string' || !target) return [];
+  const exactName = entries.filter(e => e.metadata && e.metadata.processName === target);
+  if (exactName.length) return exactName;
+  const exactId = entries.filter(e => e.metadata && e.metadata.sessionId === target);
+  if (exactId.length) return exactId;
+  return [];
+}
+
+// Build the new metadata object after toggling isArchived. Returns the new
+// object with a recomputed _checksum (or null if nextValue equals current
+// value, signalling a no-op).
+function buildUpdatedMetadata(metadata, nextValue) {
+  if (!metadata || typeof metadata !== 'object') return null;
+  if (metadata.isArchived === nextValue) return null; // no-op
+  const next = { ...metadata, isArchived: nextValue };
+  delete next._checksum;
+  next._checksum = computeMetadataChecksum(next);
+  return next;
+}
+
+// Decide which sessions to archive in idle mode. Mirrors cowork-purge's
+// classify but on the OPPOSITE direction — looking for not-yet-archived,
+// idle-too-long sessions.
+function classifyIdleCandidate(metadata, opts, nowMs) {
+  if (!metadata || typeof metadata !== 'object') return null;
+  if (metadata.isArchived === true) return null;
+  if (!Number.isFinite(opts.olderThanMs)) return null;
+  const lastActivityMs = Number(metadata.lastActivityAt) || Number(metadata.createdAt) || 0;
+  if (lastActivityMs <= 0) return null;
+  if (nowMs - lastActivityMs < opts.olderThanMs) return null;
+  return { lastActivityMs };
+}
+
+// ---------------------------------------------------------------------------
+// FS / output
+// ---------------------------------------------------------------------------
+
+const COLOR = process.stdout.isTTY && !process.env.NO_COLOR;
+const c = {
+  reset: COLOR ? '\x1b[0m' : '',
+  bold:  COLOR ? '\x1b[1m' : '',
+  dim:   COLOR ? '\x1b[2m' : '',
+  red:   COLOR ? '\x1b[31m' : '',
+  green: COLOR ? '\x1b[32m' : '',
+  yel:   COLOR ? '\x1b[33m' : '',
+};
+
+function appendArchiveLog(entry) {
+  const logPath = path.join(DIRS.coworkLogsDir, 'archive.log');
+  try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(logPath, JSON.stringify(entry) + '\n', { mode: 0o600 });
+  } catch (_) { /* never crash the archive op on log failure */ }
+}
+
+function writeMetadataAtomic(metadataPath, newData) {
+  // Use the same indentation style detection as session_store does (it
+  // uses 2-space by default; we keep that). Add a trailing newline for
+  // POSIX-friendly diffs.
+  const tmp = metadataPath + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(newData, null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(tmp, metadataPath);
+}
+
+function readSessions() {
+  const root = DIRS.claudeLocalAgentRoot;
+  const metadataFiles = stats.findSessionMetadataFiles(root);
+  return metadataFiles
+    .map(p => ({ metadata: stats.readSessionMetadata(p), metadataPath: p }))
+    .filter(e => e.metadata);
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+function cmdList(opts) {
+  const entries = readSessions();
+  if (opts.json) {
+    console.log(JSON.stringify(entries.map(e => ({
+      processName: e.metadata.processName,
+      sessionId: e.metadata.sessionId,
+      isArchived: !!e.metadata.isArchived,
+      lastActivityAt: e.metadata.lastActivityAt,
+      title: e.metadata.title || '',
+    })), null, 2));
+    return 0;
+  }
+  if (!entries.length) {
+    console.log('no sessions found');
+    return 0;
+  }
+  console.log(`${c.bold}flag    processName                  last activity      title${c.reset}`);
+  for (const { metadata: m } of entries) {
+    const flag = m.isArchived ? `${c.dim}archive${c.reset}` : `${c.green}active ${c.reset}`;
+    const ts = Number.isFinite(m.lastActivityAt)
+      ? new Date(m.lastActivityAt).toISOString().slice(0, 16).replace('T', ' ')
+      : '?';
+    console.log(`${flag} ${(m.processName || '?').padEnd(28)} ${ts}  ${c.dim}${(m.title || '').slice(0, 50)}${c.reset}`);
+  }
+  return 0;
+}
+
+function cmdSet(opts) {
+  if (!opts.target) { console.error('cowork-archive set: missing <name|id>'); return 1; }
+  const flag = parseFlagOnOff(opts.flag);
+  if (flag === null) { console.error('cowork-archive set: missing or invalid <on|off>'); return 1; }
+
+  const entries = readSessions();
+  const matches = findMatches(entries, opts.target);
+  if (matches.length === 0) {
+    console.error(`cowork-archive: no session matches "${opts.target}"`);
+    return 1;
+  }
+  if (matches.length > 1) {
+    console.error(`cowork-archive: "${opts.target}" matches ${matches.length} sessions, refusing to act:`);
+    for (const m of matches) console.error(`  ${m.metadata.processName}  (${m.metadata.sessionId})`);
+    return 1;
+  }
+  const entry = matches[0];
+  const updated = buildUpdatedMetadata(entry.metadata, flag);
+  if (!updated) {
+    console.log(`${c.dim}no-op: ${entry.metadata.processName} is already ${flag ? 'archived' : 'active'}${c.reset}`);
+    return 0;
+  }
+  try {
+    writeMetadataAtomic(entry.metadataPath, updated);
+    appendArchiveLog({
+      ts: new Date().toISOString(), action: 'set',
+      processName: entry.metadata.processName,
+      sessionId: entry.metadata.sessionId,
+      from: !!entry.metadata.isArchived, to: flag,
+    });
+    console.log(`${c.green}set${c.reset} ${entry.metadata.processName} → isArchived=${flag}`);
+    return 0;
+  } catch (e) {
+    console.error(`cowork-archive: write failed: ${e.message}`);
+    appendArchiveLog({
+      ts: new Date().toISOString(), action: 'set_failed',
+      processName: entry.metadata.processName, error: e.message,
+    });
+    return 1;
+  }
+}
+
+function cmdIdle(opts) {
+  if (!Number.isFinite(opts.olderThanMs)) {
+    console.error('cowork-archive idle: --older-than is required');
+    return 1;
+  }
+  const entries = readSessions();
+  const now = Date.now();
+  const candidates = [];
+  for (const e of entries) {
+    if (classifyIdleCandidate(e.metadata, opts, now)) candidates.push(e);
+  }
+
+  if (opts.json) {
+    const planned = candidates.map(e => ({
+      processName: e.metadata.processName,
+      sessionId: e.metadata.sessionId,
+      lastActivityAt: e.metadata.lastActivityAt,
+    }));
+    let result = null;
+    if (opts.apply && candidates.length) {
+      const errors = [];
+      for (const entry of candidates) {
+        const updated = buildUpdatedMetadata(entry.metadata, true);
+        if (!updated) continue;
+        try {
+          writeMetadataAtomic(entry.metadataPath, updated);
+          appendArchiveLog({ ts: new Date().toISOString(), action: 'idle_archive',
+                             processName: entry.metadata.processName,
+                             sessionId: entry.metadata.sessionId });
+        } catch (e) { errors.push({ processName: entry.metadata.processName, error: e.message }); }
+      }
+      result = { archived: candidates.length - errors.length, errors };
+    }
+    console.log(JSON.stringify({
+      mode: opts.apply ? 'apply' : 'dry-run',
+      olderThanMs: opts.olderThanMs,
+      planCount: candidates.length,
+      plan: planned,
+      result,
+    }, null, 2));
+    return result && result.errors.length ? 1 : 0;
+  }
+
+  const mode = opts.apply ? `${c.red}APPLY${c.reset}` : `${c.green}dry-run${c.reset}`;
+  console.log(`${c.bold}cowork-archive idle${c.reset} — mode=${mode}  threshold=${opts.olderThanMs / 86400e3}d`);
+  if (!candidates.length) {
+    console.log(`\n${c.green}nothing to archive${c.reset} ${c.dim}— no idle sessions match${c.reset}`);
+    return 0;
+  }
+  console.log(`\nplan (${candidates.length} session${candidates.length === 1 ? '' : 's'}):`);
+  for (const e of candidates) {
+    const days = Math.floor((now - e.metadata.lastActivityAt) / 86400e3);
+    console.log(`  ${(e.metadata.processName || '?').padEnd(28)} ${c.dim}idle ${days}d${c.reset}  ${c.dim}${(e.metadata.title || '').slice(0, 50)}${c.reset}`);
+  }
+  if (!opts.apply) {
+    console.log(`\n${c.dim}re-run with --apply to actually archive${c.reset}`);
+    return 0;
+  }
+  let okCount = 0, errCount = 0;
+  console.log(`\n${c.bold}archiving...${c.reset}`);
+  for (const entry of candidates) {
+    const updated = buildUpdatedMetadata(entry.metadata, true);
+    if (!updated) continue;
+    try {
+      writeMetadataAtomic(entry.metadataPath, updated);
+      appendArchiveLog({ ts: new Date().toISOString(), action: 'idle_archive',
+                         processName: entry.metadata.processName,
+                         sessionId: entry.metadata.sessionId });
+      okCount += 1;
+      console.log(`  ${c.green}archived${c.reset} ${entry.metadata.processName}`);
+    } catch (e) {
+      errCount += 1;
+      console.log(`  ${c.red}failed${c.reset}   ${entry.metadata.processName} — ${e.message}`);
+      appendArchiveLog({ ts: new Date().toISOString(), action: 'idle_archive_failed',
+                         processName: entry.metadata.processName, error: e.message });
+    }
+  }
+  console.log(`\nresult: ${c.green}${okCount} archived${c.reset}` + (errCount > 0 ? `, ${c.red}${errCount} failed${c.reset}` : ''));
+  return errCount > 0 ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+function printHelp() {
+  console.log(`cowork-archive — toggle the isArchived flag on cowork sessions
+
+Usage:
+  cowork-archive list                            # show all sessions + their flag
+  cowork-archive set <name|id> on|off            # archive or un-archive a session
+  cowork-archive idle --older-than=<spec>        # archive idle (dry-run by default)
+                                                 # add --apply to actually do it
+  cowork-archive --help
+
+Spec format for --older-than: 12h, 14d, 2w, 1m
+Audit trail: ~/.local/state/claude-cowork/logs/archive.log`);
+}
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) { printHelp(); return 0; }
+  if (opts.error) {
+    console.error(`cowork-archive: ${opts.error}`);
+    printHelp();
+    return 1;
+  }
+  switch (opts.command) {
+    case 'list': return cmdList(opts);
+    case 'set':  return cmdSet(opts);
+    case 'idle': return cmdIdle(opts);
+    default:
+      console.error(`cowork-archive: unknown command "${opts.command}"`);
+      printHelp();
+      return 1;
+  }
+}
+
+if (require.main === module) {
+  process.exit(main());
+}
+
+module.exports = {
+  parseArgs,
+  parseDuration,
+  parseFlagOnOff,
+  findMatches,
+  buildUpdatedMetadata,
+  classifyIdleCandidate,
+};
