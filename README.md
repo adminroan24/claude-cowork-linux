@@ -524,6 +524,47 @@ The app enables `GlobalShortcutsPortal` for Wayland global shortcut support via 
 
 ---
 
+## ![](.github/assets/icons/console-24x24.png) Diagnostic Tools
+
+A small family of read-only (and one optional mutating) CLIs ships in the
+repo root. All are pure Node, no extra deps. Run with `--help` for full
+flag listings.
+
+| Tool | Purpose | Default behaviour |
+|:-----|:--------|:------------------|
+| `./cowork-doctor` | Preflight health check — claude binary, secret-service, state dirs, `/sessions/` symlink, asar drift, systemd unit, recent diagnostics | read-only; exit 1 on any fail |
+| `./cowork-stats` | Session + diagnostics dashboard — totals, recently-active sessions with err counts and disk usage, per-day spawn-event breakdown | read-only; default 7-day window |
+| `./cowork-asar-fingerprint` | Records SHA-256 of `linux-app-extracted/index.js` so a Claude Desktop update that shifts the asar surfaces as drift before it bites | read-only; auto-wired into `launch.sh` as a quiet preflight |
+| `./cowork-notify-tail` | Tails `spawn-diagnostics.jsonl` and pops `notify-send` for `auth_rejected` (and any other kinds you opt into via `--kinds`) | read-only; falls back to stdout if `notify-send` is missing |
+| `./cowork-purge` | Cleans up archived sessions older than N days, with size preview before delete | **dry-run by default** — `--apply` is required to actually delete |
+
+Diagnostic events live at `~/.local/state/claude-cowork/logs/spawn-diagnostics.jsonl`
+(JSONL, rotates at 10 MB) and the purge audit trail at `purge.log` next to it.
+
+### Sample workflow
+
+```bash
+# After a fresh install
+./cowork-doctor                    # confirm everything green
+./launch.sh                        # first run records asar fingerprint baseline
+
+# Ongoing: install the user-level notification daemon
+sed "s|REPO_ROOT|$PWD|" docs/cowork-notify-tail.service \
+  > ~/.config/systemd/user/cowork-notify-tail.service
+systemctl --user daemon-reload
+systemctl --user enable --now cowork-notify-tail.service
+
+# When something feels off
+./cowork-doctor                    # quick triage
+./cowork-stats --days 30           # see which session is misbehaving (err:N column)
+
+# Disk reclamation (try the dry-run first!)
+./cowork-purge --older-than=60d    # dry-run, lists candidates with sizes
+./cowork-purge --older-than=60d --apply  # actually delete; audit at purge.log
+```
+
+---
+
 ## ![](.github/assets/icons/console-24x24.png) Development
 
 ```bash
