@@ -1,0 +1,309 @@
+#!/usr/bin/env node
+'use strict';
+
+// cowork-stats — read-only summary of cowork sessions and spawn diagnostics.
+//
+// Reads:
+//   ~/.config/Claude/local-agent-mode-sessions/<userId>/<orgId>/local_*.json
+//   ~/.local/state/claude-cowork/logs/spawn-diagnostics.jsonl
+//
+// Output: a quick at-a-glance picture of "what have I been doing in cowork
+// lately" + "is anything broken." Mutates nothing.
+//
+// Usage:
+//   cowork-stats               # default 7-day window
+//   cowork-stats --days 30     # widen the window
+//   cowork-stats --json        # machine-readable output (for scripting)
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const { createDirs } = require('./stubs/cowork/dirs.js');
+
+const DIRS = createDirs();
+const HOME = os.homedir();
+
+// ---------------------------------------------------------------------------
+// Argv
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv) {
+  const out = { days: 7, json: false, help: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') out.help = true;
+    else if (a === '--json') out.json = true;
+    else if (a === '--days') out.days = parseInt(argv[++i], 10) || 7;
+    else if (a.startsWith('--days=')) out.days = parseInt(a.slice('--days='.length), 10) || 7;
+    else { console.error(`cowork-stats: unknown arg: ${a}`); out.help = true; }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (exported for tests)
+// ---------------------------------------------------------------------------
+
+function isSessionMetadataName(name) {
+  return /^local_[0-9a-f-]{8,}\.json$/.test(name);
+}
+
+function findSessionMetadataFiles(rootDir, fsImpl = fs) {
+  // Look exactly one or two levels deep — userId/orgId/local_*.json.
+  // Anything else is plugin/cache cruft and we don't want to walk the
+  // entire tree (large session storage dirs would be slow).
+  const out = [];
+  let userIds;
+  try { userIds = fsImpl.readdirSync(rootDir, { withFileTypes: true }); } catch (_) { return out; }
+  for (const userEntry of userIds) {
+    if (!userEntry.isDirectory() || userEntry.name.startsWith('.')) continue;
+    if (userEntry.name === 'sessions' || userEntry.name === 'skills-plugin') continue;
+    const userDir = path.join(rootDir, userEntry.name);
+    let orgs;
+    try { orgs = fsImpl.readdirSync(userDir, { withFileTypes: true }); } catch (_) { continue; }
+    for (const orgEntry of orgs) {
+      if (!orgEntry.isDirectory()) continue;
+      const orgDir = path.join(userDir, orgEntry.name);
+      let entries;
+      try { entries = fsImpl.readdirSync(orgDir, { withFileTypes: true }); } catch (_) { continue; }
+      for (const e of entries) {
+        if (e.isFile() && isSessionMetadataName(e.name)) {
+          out.push(path.join(orgDir, e.name));
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function readSessionMetadata(filePath, fsImpl = fs) {
+  try {
+    const raw = fsImpl.readFileSync(filePath, 'utf8');
+    return JSON.parse(raw);
+  } catch (_) { return null; }
+}
+
+function readDiagnosticsEvents(logPath, sinceMs, fsImpl = fs) {
+  if (!fsImpl.existsSync(logPath)) return [];
+  let text;
+  try { text = fsImpl.readFileSync(logPath, 'utf8'); } catch (_) { return []; }
+  const events = [];
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    let e; try { e = JSON.parse(line); } catch (_) { continue; }
+    const ts = Date.parse(e.ts);
+    if (Number.isFinite(ts) && ts < sinceMs) continue;
+    events.push(e);
+  }
+  return events;
+}
+
+function summarizeSessions(metadatas, sinceMs) {
+  const summary = {
+    total: 0,
+    active: 0,
+    archived: 0,
+    byModel: {},
+    recentlyActive: [],
+    createdInWindow: 0,
+    lastActivityAt: null,
+  };
+  for (const m of metadatas) {
+    if (!m || typeof m !== 'object') continue;
+    summary.total += 1;
+    if (m.isArchived) summary.archived += 1; else summary.active += 1;
+    if (typeof m.model === 'string') {
+      summary.byModel[m.model] = (summary.byModel[m.model] || 0) + 1;
+    }
+    if (Number(m.createdAt) >= sinceMs) summary.createdInWindow += 1;
+    if (Number.isFinite(m.lastActivityAt)) {
+      if (summary.lastActivityAt === null || m.lastActivityAt > summary.lastActivityAt) {
+        summary.lastActivityAt = m.lastActivityAt;
+      }
+      if (m.lastActivityAt >= sinceMs) {
+        summary.recentlyActive.push({
+          processName: m.processName || '(unnamed)',
+          title: m.title || '',
+          model: m.model || '',
+          lastActivityAt: m.lastActivityAt,
+          isArchived: !!m.isArchived,
+        });
+      }
+    }
+  }
+  summary.recentlyActive.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+  return summary;
+}
+
+function summarizeDiagnostics(events, sinceMs) {
+  const counts = {};
+  const perDay = {}; // 'YYYY-MM-DD' → { total, byKind: {} }
+  let lastAuthRejected = null;
+  for (const e of events) {
+    counts[e.kind] = (counts[e.kind] || 0) + 1;
+    const ts = Date.parse(e.ts);
+    if (Number.isFinite(ts)) {
+      const day = new Date(ts).toISOString().slice(0, 10);
+      if (!perDay[day]) perDay[day] = { total: 0, byKind: {} };
+      perDay[day].total += 1;
+      perDay[day].byKind[e.kind] = (perDay[day].byKind[e.kind] || 0) + 1;
+    }
+    if (e.kind === 'auth_rejected') {
+      if (!lastAuthRejected || (e.ts || '') > (lastAuthRejected.ts || '')) {
+        lastAuthRejected = e;
+      }
+    }
+  }
+  return { counts, perDay, lastAuthRejected, total: events.length };
+}
+
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+
+const COLOR = process.stdout.isTTY && !process.env.NO_COLOR;
+const c = {
+  reset: COLOR ? '\x1b[0m' : '',
+  bold:  COLOR ? '\x1b[1m' : '',
+  dim:   COLOR ? '\x1b[2m' : '',
+  red:   COLOR ? '\x1b[31m' : '',
+  green: COLOR ? '\x1b[32m' : '',
+  yel:   COLOR ? '\x1b[33m' : '',
+  cyan:  COLOR ? '\x1b[36m' : '',
+};
+
+function fmtAge(ms) {
+  if (!Number.isFinite(ms)) return '—';
+  const sec = Math.floor((Date.now() - ms) / 1000);
+  if (sec < 60)         return `${sec}s ago`;
+  if (sec < 3600)       return `${Math.floor(sec / 60)}m ago`;
+  if (sec < 86400)      return `${Math.floor(sec / 3600)}h ago`;
+  if (sec < 86400 * 30) return `${Math.floor(sec / 86400)}d ago`;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function pad(s, n) {
+  s = String(s);
+  return s.length >= n ? s : s + ' '.repeat(n - s.length);
+}
+
+function printText(opts, sessions, diag) {
+  console.log(`${c.bold}cowork-stats${c.reset} — last ${opts.days}d window` +
+              ` ${c.dim}(${new Date(Date.now() - opts.days * 86400000).toISOString().slice(0, 10)} → today)${c.reset}\n`);
+
+  console.log(`${c.bold}${c.cyan}sessions${c.reset}`);
+  console.log(`  total: ${sessions.total}  ` +
+              `${c.green}active: ${sessions.active}${c.reset}  ` +
+              `${c.dim}archived: ${sessions.archived}${c.reset}  ` +
+              `created in window: ${sessions.createdInWindow}`);
+  if (sessions.lastActivityAt) {
+    console.log(`  last activity: ${fmtAge(sessions.lastActivityAt)}`);
+  }
+  if (Object.keys(sessions.byModel).length) {
+    const models = Object.entries(sessions.byModel)
+      .sort((a, b) => b[1] - a[1])
+      .map(([m, n]) => `${m}=${n}`)
+      .join(', ');
+    console.log(`  by model: ${models}`);
+  }
+
+  if (sessions.recentlyActive.length) {
+    console.log(`\n${c.bold}${c.cyan}recently active sessions${c.reset}`);
+    const top = sessions.recentlyActive.slice(0, 10);
+    for (const s of top) {
+      const tag = s.isArchived ? `${c.dim}[archived]${c.reset}` : `${c.green}[active]${c.reset}  `;
+      const title = s.title ? `${s.title.slice(0, 60)}` : '(no title)';
+      console.log(`  ${tag} ${pad(s.processName, 28)} ${pad(fmtAge(s.lastActivityAt), 10)} ${c.dim}${title}${c.reset}`);
+    }
+    if (sessions.recentlyActive.length > top.length) {
+      console.log(`  ${c.dim}… ${sessions.recentlyActive.length - top.length} more${c.reset}`);
+    }
+  }
+
+  console.log(`\n${c.bold}${c.cyan}spawn diagnostics${c.reset}`);
+  if (diag.total === 0) {
+    console.log(`  ${c.green}no events in window${c.reset} ${c.dim}— clean run${c.reset}`);
+  } else {
+    const parts = Object.entries(diag.counts)
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, n]) => `${colorForKind(k)}${k}=${n}${c.reset}`);
+    console.log(`  ${parts.join(', ')}`);
+    if (diag.lastAuthRejected) {
+      const ts = diag.lastAuthRejected.ts ? fmtAge(Date.parse(diag.lastAuthRejected.ts)) : '?';
+      console.log(`  ${c.red}auth rejection ${ts}${c.reset} — likely needs relogin in Claude Desktop`);
+      if (diag.lastAuthRejected.snippet) {
+        console.log(`    ${c.dim}"${diag.lastAuthRejected.snippet}"${c.reset}`);
+      }
+    }
+    const days = Object.keys(diag.perDay).sort();
+    if (days.length > 1) {
+      console.log(`  ${c.dim}per day:${c.reset}`);
+      for (const day of days) {
+        const d = diag.perDay[day];
+        const breakdown = Object.entries(d.byKind).map(([k, n]) => `${k}=${n}`).join(' ');
+        console.log(`    ${day}  total=${d.total}  ${c.dim}${breakdown}${c.reset}`);
+      }
+    }
+  }
+}
+
+function colorForKind(kind) {
+  if (kind === 'auth_rejected' || kind === 'spawn_throw' || kind === 'spawn_proc_error') return c.red;
+  if (kind === 'exit_nonzero' || kind === 'exit_signaled') return c.yel;
+  return c.dim;
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    console.log(`cowork-stats — session + diagnostics summary
+
+Usage: cowork-stats [options]
+
+Options:
+  --days <n>    window for "recent" stats (default: 7)
+  --json        emit machine-readable JSON
+  -h, --help    show this help`);
+    process.exit(0);
+  }
+
+  const sinceMs = Date.now() - opts.days * 86400 * 1000;
+  const root = DIRS.claudeLocalAgentRoot;
+  const metadataFiles = findSessionMetadataFiles(root);
+  const metadatas = metadataFiles.map(p => readSessionMetadata(p)).filter(Boolean);
+  const sessionSummary = summarizeSessions(metadatas, sinceMs);
+
+  const diagPath = path.join(DIRS.coworkLogsDir, 'spawn-diagnostics.jsonl');
+  const events = readDiagnosticsEvents(diagPath, sinceMs);
+  const diagSummary = summarizeDiagnostics(events, sinceMs);
+
+  if (opts.json) {
+    console.log(JSON.stringify({
+      windowDays: opts.days,
+      sessions: sessionSummary,
+      diagnostics: diagSummary,
+    }, null, 2));
+    return;
+  }
+
+  printText(opts, sessionSummary, diagSummary);
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  parseArgs,
+  isSessionMetadataName,
+  findSessionMetadataFiles,
+  readSessionMetadata,
+  readDiagnosticsEvents,
+  summarizeSessions,
+  summarizeDiagnostics,
+};
