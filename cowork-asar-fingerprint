@@ -1,0 +1,268 @@
+#!/usr/bin/env node
+'use strict';
+
+// cowork-asar-fingerprint — record + compare a fingerprint of the extracted
+// Claude Desktop asar so we know when the upstream app has shifted.
+//
+// Why: our stubs patch a specific shape of the asar's index.js (the main
+// entry that registers IPC handlers, drives spawn, etc.). When Claude
+// Desktop updates and a new asar is unpacked, that shape may shift in ways
+// that break our patches silently. This tool gives us an early warning.
+//
+// What's fingerprinted:
+//   - linux-app-extracted/index.js          (main asar entry, biggest signal)
+//   - linux-app-extracted/package.json      (declared version, if present)
+//
+// State file:
+//   ~/.local/state/claude-cowork/asar-fingerprint.json
+//
+// Exit codes:
+//   0 — no drift (or first run / nothing extracted yet)
+//   2 — drift detected AND --strict was set
+//
+// Usage:
+//   cowork-asar-fingerprint              # check + auto-update on first run
+//   cowork-asar-fingerprint --no-update  # check only, never write
+//   cowork-asar-fingerprint --strict     # exit 2 if drift detected
+//   cowork-asar-fingerprint --json       # machine-readable output
+//   cowork-asar-fingerprint --reset      # forget previous fingerprint
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const { createDirs } = require('./stubs/cowork/dirs.js');
+const DIRS = createDirs();
+
+const REPO_ROOT = __dirname;
+const FILES_TO_FINGERPRINT = [
+  ['linux-app-extracted/index.js',     'asar.indexJs'],
+  ['linux-app-extracted/package.json', 'asar.packageJson'],
+];
+
+const STATE_PATH = path.join(DIRS.coworkStateRoot, 'asar-fingerprint.json');
+
+// ---------------------------------------------------------------------------
+// argv
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv) {
+  const out = {
+    update: true,
+    strict: false,
+    json: false,
+    reset: false,
+    quiet: false,
+    help: false,
+  };
+  for (const a of argv) {
+    if (a === '-h' || a === '--help') out.help = true;
+    else if (a === '--no-update') out.update = false;
+    else if (a === '--strict') out.strict = true;
+    else if (a === '--json') out.json = true;
+    else if (a === '--reset') out.reset = true;
+    else if (a === '--quiet') out.quiet = true;
+    else { console.error(`cowork-asar-fingerprint: unknown arg: ${a}`); out.help = true; }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (exported)
+// ---------------------------------------------------------------------------
+
+function hashFile(filePath, fsImpl = fs) {
+  let stat;
+  try { stat = fsImpl.statSync(filePath); } catch (_) { return null; }
+  if (!stat.isFile()) return null;
+  const buf = fsImpl.readFileSync(filePath);
+  const sha = crypto.createHash('sha256').update(buf).digest('hex');
+  return { sha256: sha, size: stat.size, mtimeMs: Math.floor(stat.mtimeMs) };
+}
+
+function buildFingerprint(repoRoot, filesSpec, fsImpl = fs) {
+  const out = {};
+  for (const [relPath, label] of filesSpec) {
+    const abs = path.join(repoRoot, relPath);
+    const fp = hashFile(abs, fsImpl);
+    out[label] = fp; // null if missing
+  }
+  return out;
+}
+
+function declaredVersionFromPackageJson(packageJsonPath, fsImpl = fs) {
+  try {
+    const raw = fsImpl.readFileSync(packageJsonPath, 'utf8');
+    const data = JSON.parse(raw);
+    return typeof data.version === 'string' ? data.version : null;
+  } catch (_) { return null; }
+}
+
+function compareFingerprints(prev, curr) {
+  // Returns: { drift: boolean, changedFiles: string[], firstRun: boolean,
+  //            missingNow: string[], previouslyAbsent: string[] }
+  const result = {
+    drift: false,
+    firstRun: !prev,
+    changedFiles: [],
+    missingNow: [],
+    previouslyAbsent: [],
+  };
+  if (!prev) return result;
+  const labels = new Set([...Object.keys(prev.files || {}), ...Object.keys(curr.files || {})]);
+  for (const label of labels) {
+    const a = prev.files && prev.files[label];
+    const b = curr.files && curr.files[label];
+    if (!a && b) {
+      result.previouslyAbsent.push(label);
+      result.drift = true;
+    } else if (a && !b) {
+      result.missingNow.push(label);
+      result.drift = true;
+    } else if (a && b && a.sha256 !== b.sha256) {
+      result.changedFiles.push(label);
+      result.drift = true;
+    }
+  }
+  return result;
+}
+
+function readState(statePath, fsImpl = fs) {
+  if (!fsImpl.existsSync(statePath)) return null;
+  try {
+    return JSON.parse(fsImpl.readFileSync(statePath, 'utf8'));
+  } catch (_) { return null; }
+}
+
+function writeState(statePath, data, fsImpl = fs) {
+  fsImpl.mkdirSync(path.dirname(statePath), { recursive: true, mode: 0o700 });
+  const tmp = statePath + '.tmp';
+  fsImpl.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+  fsImpl.renameSync(tmp, statePath);
+}
+
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+
+const COLOR = process.stdout.isTTY && !process.env.NO_COLOR;
+const c = {
+  reset: COLOR ? '\x1b[0m' : '',
+  bold:  COLOR ? '\x1b[1m' : '',
+  dim:   COLOR ? '\x1b[2m' : '',
+  red:   COLOR ? '\x1b[31m' : '',
+  green: COLOR ? '\x1b[32m' : '',
+  yel:   COLOR ? '\x1b[33m' : '',
+};
+
+function printHelp() {
+  console.log(`cowork-asar-fingerprint — early warning for upstream asar changes
+
+Usage: cowork-asar-fingerprint [options]
+
+Options:
+  --no-update    only check, do not write the fingerprint file
+  --strict       exit 2 if drift is detected
+  --reset        forget the previous fingerprint, write current as new baseline
+  --json         machine-readable output
+  --quiet        only print on drift
+  -h, --help     show this help
+
+State file: ${STATE_PATH}`);
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) { printHelp(); process.exit(0); }
+
+  if (opts.reset) {
+    try { fs.unlinkSync(STATE_PATH); } catch (_) {}
+    if (!opts.quiet) console.log(`forgot previous fingerprint at ${STATE_PATH}`);
+  }
+
+  const extractedDir = path.join(REPO_ROOT, 'linux-app-extracted');
+  if (!fs.existsSync(extractedDir)) {
+    const msg = 'linux-app-extracted/ not present — run install/launch first to extract the asar';
+    if (opts.json) {
+      console.log(JSON.stringify({ status: 'no-extraction', detail: msg }, null, 2));
+    } else if (!opts.quiet) {
+      console.log(`${c.yel}[no extraction]${c.reset} ${msg}`);
+    }
+    process.exit(0);
+  }
+
+  const files = buildFingerprint(REPO_ROOT, FILES_TO_FINGERPRINT);
+  const declaredVersion = declaredVersionFromPackageJson(
+    path.join(REPO_ROOT, 'linux-app-extracted', 'package.json'));
+  const current = {
+    version: 1,
+    capturedAt: new Date().toISOString(),
+    declaredVersion,
+    files,
+  };
+
+  const prev = readState(STATE_PATH);
+  const cmp = compareFingerprints(prev, current);
+
+  if (opts.json) {
+    console.log(JSON.stringify({
+      status: cmp.drift ? 'drift' : (cmp.firstRun ? 'first-run' : 'unchanged'),
+      compare: cmp,
+      previous: prev,
+      current,
+      stateFile: STATE_PATH,
+    }, null, 2));
+  } else if (cmp.firstRun) {
+    if (!opts.quiet) {
+      console.log(`${c.green}[baseline]${c.reset} no previous fingerprint — recording current state`);
+      if (declaredVersion) console.log(`  declared version: ${declaredVersion}`);
+      for (const [label, fp] of Object.entries(files)) {
+        if (fp) console.log(`  ${c.dim}${label}: ${fp.sha256.slice(0, 12)}… (${fp.size}B)${c.reset}`);
+      }
+    }
+  } else if (cmp.drift) {
+    console.log(`${c.red}${c.bold}[drift detected]${c.reset} the upstream asar appears to have changed`);
+    if (prev.declaredVersion !== current.declaredVersion) {
+      console.log(`  declared version: ${prev.declaredVersion || '?'} -> ${current.declaredVersion || '?'}`);
+    }
+    for (const label of cmp.changedFiles) {
+      const a = prev.files[label], b = current.files[label];
+      console.log(`  ${c.yel}changed${c.reset} ${label}: ${a.sha256.slice(0, 12)}… -> ${b.sha256.slice(0, 12)}…  (${a.size}B -> ${b.size}B)`);
+    }
+    for (const label of cmp.missingNow) {
+      console.log(`  ${c.red}missing${c.reset} ${label} (was present before)`);
+    }
+    for (const label of cmp.previouslyAbsent) {
+      console.log(`  ${c.yel}new${c.reset}     ${label}`);
+    }
+    console.log(`  ${c.dim}previous baseline: ${prev.capturedAt}${c.reset}`);
+    console.log(`\n  ${c.bold}what this means:${c.reset} our patches in stubs/ assume specific shapes`);
+    console.log(`  in the asar's index.js. After an upstream update, run the test suite`);
+    console.log(`  and verify cowork still works end-to-end before pushing.`);
+  } else if (!opts.quiet) {
+    console.log(`${c.green}[unchanged]${c.reset} no asar drift since ${c.dim}${prev.capturedAt}${c.reset}`);
+  }
+
+  if (opts.update) writeState(STATE_PATH, current);
+
+  if (cmp.drift && opts.strict) process.exit(2);
+  process.exit(0);
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  parseArgs,
+  hashFile,
+  buildFingerprint,
+  declaredVersionFromPackageJson,
+  compareFingerprints,
+  readState,
+  writeState,
+};

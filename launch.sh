@@ -147,6 +147,13 @@ else
   echo "Using cached app.asar (no changes)"
 fi
 
+# Asar drift early-warning: prints only on drift (--quiet), never blocks.
+# Helps notice when an upstream Claude Desktop update has shifted the asar
+# under our stubs. See cowork-asar-fingerprint --help.
+if [ -x "./cowork-asar-fingerprint" ]; then
+  ./cowork-asar-fingerprint --quiet || true
+fi
+
 # ============================================================
 # Fix Code tab binary: the asar downloads a macOS Mach-O binary to
 # claude-code/<version>/claude. Replace with the Linux binary so
