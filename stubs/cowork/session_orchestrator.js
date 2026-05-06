@@ -1803,8 +1803,8 @@ const GLOBAL_CLAUDE_DIR = path.join(os.homedir(), '.claude');
  * @param {string} sessionClaudeDir - Resolved host path to session .claude dir
  * @param {function} [trace] - Logging function
  */
-function symlinkGlobalConfig(sessionClaudeDir, trace = () => {}) {
-  if (!fs.existsSync(GLOBAL_CLAUDE_DIR)) {
+function symlinkGlobalConfig(sessionClaudeDir, trace = () => {}, globalDir = GLOBAL_CLAUDE_DIR) {
+  if (!fs.existsSync(globalDir)) {
     trace('No global .claude dir found, skipping config symlinks');
     return;
   }
@@ -1813,11 +1813,11 @@ function symlinkGlobalConfig(sessionClaudeDir, trace = () => {}) {
   const GLOBAL_FILES = ['CLAUDE.md', 'settings.json', 'settings.local.json'];
 
   trace('=== SYMLINK GLOBAL CONFIG ===');
-  trace('Global: ' + GLOBAL_CLAUDE_DIR);
+  trace('Global: ' + globalDir);
   trace('Session: ' + sessionClaudeDir);
 
   for (const name of [...GLOBAL_DIRS, ...GLOBAL_FILES]) {
-    const globalPath = path.join(GLOBAL_CLAUDE_DIR, name);
+    const globalPath = path.join(globalDir, name);
     const sessionPath = path.join(sessionClaudeDir, name);
 
     if (!fs.existsSync(globalPath)) {
@@ -1860,6 +1860,7 @@ module.exports = {
   createSessionOrchestrator,
   removeResumeArgs,
   symlinkGlobalConfig,
+  translateHostConfigDir,
   // Bridge credential helpers
   readRemoteSessionIdFromBridgeState,
   // Bridge spawn args (exported for testing)
