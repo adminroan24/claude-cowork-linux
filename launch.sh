@@ -127,6 +127,20 @@ if [ -f "$INDEX_JS" ] && grep -qE '[a-zA-Z_$][a-zA-Z0-9_$]*\.app\.isPackaged\?pr
   sed -i -E 's/[a-zA-Z_$][a-zA-Z0-9_$]*\.app\.isPackaged\?process\.resourcesPath://g' "$INDEX_JS"
 fi
 
+# Disclaimer wrapper bypass: the asar wraps every spawn() through
+# Helpers/disclaimer when process.platform === "darwin". We spoof darwin,
+# so on Linux this wrapper (a stub `exit 127` script that the asar drops
+# into ~/.config/Claude/Helpers/) blocks every MCP server and CLI tool the
+# asar tries to spawn — they all fail with EACCES or exit 127. The asar
+# already has a Linux/Windows code path that returns the cmd unwrapped
+# (`return process.platform!=="darwin" ? e : {cmd:disclaimer, args:[e.cmd, ...e.args]}`).
+# We patch the function body to always take that passthrough path so MCP
+# servers, the Code tab CLI, and any other spawn() target run directly.
+if [ -f "$INDEX_JS" ] && grep -qE 'function [a-zA-Z_$][a-zA-Z0-9_$]*\(([a-zA-Z_$][a-zA-Z0-9_$]*)\)\{return process\.platform!=="darwin"\?\1:\{cmd:' "$INDEX_JS"; then
+  echo "Patching disclaimer wrapper to always passthrough (Linux + spoofed darwin)..."
+  sed -i -E 's/function ([a-zA-Z_$][a-zA-Z0-9_$]*)\(([a-zA-Z_$][a-zA-Z0-9_$]*)\)\{return process\.platform!=="darwin"\?\2:\{cmd:[a-zA-Z_$][a-zA-Z0-9_$]*\(\),args:\[\2\.cmd,\.\.\.\2\.args\]\}\}/function \1(\2){return \2}/g' "$INDEX_JS"
+fi
+
 # Only repack if stub is newer than asar (or asar doesn't exist)
 # Repack if any file in the extracted tree is newer than the cached asar.
 _needs_repack=false
